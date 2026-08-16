@@ -1,2 +1,4 @@
 log
 .idea
+func_metadata.bin
+vendor/

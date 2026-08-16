@@ -4,60 +4,99 @@
   <h1 align="center">
     AutoRoute
   </h1>
+  <p align="center">
+    Gin 框架的自动路由中间件 —— 极速创建 · 极速开发
+  </p>
 </div>
 
-#### 项目简介
->  Gin框架的路由中间件
->  极速创建 极速开发
->  致力于接口开发尽可能少的修改文件
->  纵享丝滑
+## 特性
 
+- 注册一个 `struct` 即自动暴露一组接口，路由规则 `/{handler}/{method}`
+- 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON body 自动合并
+- 内置统一请求队列、超时保护、预处理拦截（`HandlerPre`）
+- 兼容 WebSocket 长连接，与 HTTP 共用同一套调度逻辑
+- 支持 proto 动态反序列化
+- 统一错误码：404 / 400 / 401 / 886 / 888 / 500
 
+> 详细设计与请求链路见 [设计文档](docs/DESIGN.md)
 
+## 快速开始
 
-#### 运行项目
+```go
+package main
 
-``` gameHandler.go
-package handler
+import "github.com/odinZzzzz/autoRoute"
 
-import (
-	"github.com/gin-gonic/gin"
-	"github.com/odinZzzzz/autoRoute"
-)
+func main() {
+	autoRoute.StartServer(autoRoute.StartOption{
+		Port: 8080,
+		InitHandler: func(r *autoRoute.AutoRoute) {
+			r.Register("game", gameHandler{AutoHandler: autoRoute.AutoHandler{}})
+		},
+		Option: autoRoute.RouteOption{
+			Debug: true,
+		},
+	})
+}
 
 type gameHandler struct {
 	autoRoute.AutoHandler
 }
 
-// 接口预处理函数 如果入参 不携带指定参数就拒绝访问
+// 接口预处理：token 校验失败则整体拦截
 func (c gameHandler) HandlerPre(msg map[string]interface{}) bool {
-	checkRes := true
-	if msg["token"] != "12306" {
-		checkRes = false
-	}
-	return checkRes
+	return msg["token"] == "12306"
 }
 
-func (c gameHandler) Login(msg *game.LoginDefine) interface{} {
-
+// query 参数 a 会自动匹配到大写 A 的 struct 属性
+func (c gameHandler) Login(msg *loginDefine) interface{} {
 	return c.Suc(map[string]any{
-		"uid":      10000001,
-		"nickname": "芥末",
-		"msg1":     msg.A,
+		"uid":  10000001,
+		"msg":  msg.A,
 	})
 }
 
+type loginDefine struct {
+	A string
+}
 ```
-- 1 query参数a会自动匹配到大写A的struct属性中 
-- 2 token 为示例中HandlerPre 接口的透参
-- 3 接口 127.0.0.1:8080/game/Login?token=12306&&a=123
-- 4 query 和 raw 合并在了msg的map里
-- 5 全新的proto动态解析功能
-![img.png](img.png)
--6 兼容websocket长链接口
-![img.png](img_1.png)
-- 
+
 ```bash
-go mod tidy
-go run main.go
+go run ./cmd/test   # 或直接运行你的 main.go
 ```
+
+访问 `http://127.0.0.1:8080/game/Login?token=12306&a=hello` 即可命中 `Login`。
+
+## 配置项
+
+```go
+type RouteOption struct {
+	Debug    bool          // Debug 详细日志（默认 false）
+	UseProto bool          // 接口接参使用 protoBuf
+	Timeout  time.Duration // 接口超时（默认 8s）
+	QueueSize int          // 请求队列容量（默认 10）
+	WorkerNum int          // 队列消费协程数（默认 CPU 核数）
+}
+```
+
+## 错误码
+
+| code | 含义 |
+| --- | --- |
+| 200 | 成功 |
+| 400 | 预处理拦截 |
+| 401 | 参数解析失败 |
+| 404 | 接口不存在 |
+| 500 | 业务方法 panic |
+| 886 | 队列繁忙，请稍后重试 |
+| 888 | 接口超时 |
+
+## WebSocket
+
+连接 `ws://127.0.0.1:8080/ws`，发送：
+
+```json
+{ "handle": "game/Login", "req_id": 1, "data": { "token": "12306", "a": "hello" } }
+```
+
+响应会原样带回 `req_id`。
