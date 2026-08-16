@@ -2,11 +2,12 @@ package main
 
 import (
 	"fmt"
+
 	"github.com/odinZzzzz/autoRoute/tool"
 )
 
 func main() {
-	var que = tool.GetQueue("game")
+	que := tool.GetQueue("game")
 	for i := 0; i < 10; i++ {
 		que.Enqueue(&tool.ReqData{
 			HandlerName: "game",
@@ -14,8 +15,8 @@ func main() {
 		})
 	}
 	for {
-		a, b := que.Dequeue()
-		if !b {
+		a, ok := que.Dequeue()
+		if !ok {
 			break
 		}
 		fmt.Println(a.MethodName)

@@ -6,7 +6,6 @@ import (
 )
 
 func main() {
-	// 定义一个函数
 	autoRoute.StartServer(autoRoute.StartOption{
 		Port:        8080,
 		InitHandler: InitHandler,
@@ -16,14 +15,15 @@ func main() {
 		},
 	})
 }
+
 func InitHandler(r *autoRoute.AutoRoute) {
-	//创建接口并注册接口
 	r.Register("demo", demoHandler{AutoHandler: autoRoute.AutoHandler{}})
 }
 
 type demoHandler struct {
 	autoRoute.AutoHandler
 }
+
 type paramDefine struct {
 	A   string
 	Gin *gin.Context
@@ -31,7 +31,7 @@ type paramDefine struct {
 
 func (c demoHandler) Test(msg map[string]interface{}) interface{} {
 	loginParam := autoRoute.FormatParam(msg, paramDefine{})
-	//参数中会注入gin.Context 置空后返回
+	// 参数中会注入gin.Context 置空后返回
 	loginParam.Gin = nil
 
 	return c.Suc(gin.H{

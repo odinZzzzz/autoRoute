@@ -191,14 +191,19 @@ case <-ctx.Done():
 ## 7. 目录结构
 
 ```text
-autoRoute.go        启动流程、全局实例、队列消费协程
-mid.go              HTTP/WS 中间件、invoke 统一入口、参数适配
-tool.go             反射注册、日志、FormatParam 参数映射
-autoRoute_test.go   调度核心的单元测试
-tool/
-  quequeTool.go     通用线程安全队列（独立工具）
-  structTool.go     函数元数据导入导出
-cmd/                可运行示例与调试入口
+config.go          运行配置 RouteOption 与默认值
+server.go          启动流程、全局实例、WebSocket 入口
+registry.go        路由表、反射注册与签名校验
+dispatcher.go      核心调度：请求队列、消费协程、invoke
+transport.go       网络层公共抽象（路径解析、耗时统计）
+transport_http.go  HTTP 传输层
+transport_ws.go    WebSocket 传输层
+params.go          参数合并与结构体映射
+response.go        统一错误码与响应构造
+log.go             日志工具
+autoRoute_test.go  调度核心的单元测试
+tool/              通用工具包（ReqData、线程安全队列、元数据）
+examples/          可运行示例（basic / queue / chan / metadata）
 ```
 
 ## 8. 已知限制与后续规划

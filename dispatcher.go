@@ -1,0 +1,164 @@
+package autoRoute
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+
+	"github.com/odinZzzzz/autoRoute/tool"
+	"google.golang.org/protobuf/proto"
+)
+
+// reqChannel 全局有界请求队列
+var reqChannel chan *tool.ReqData
+
+// FncCall 根据 ReqData 执行注册的业务方法, 供队列消费协程调用
+func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
+	handlerMapMu.RLock()
+	method, ok := AutoHandlerMap[r.HandlerName][r.MethodName]
+	handlerMapMu.RUnlock()
+	if ok {
+		if res, ok := method.Func(r.Param); ok {
+			return res
+		}
+		return nil
+	}
+	return errResp(codeNotFound, "接口不存在")
+}
+
+// QueueMid 将请求投递到全局队列, 队列满时返回 code=886
+func (a *AutoRoute) QueueMid(req *tool.ReqData) interface{} {
+	if reqChannel == nil {
+		return errResp(codeInternal, "服务未启动")
+	}
+	select {
+	case reqChannel <- req:
+		return nil
+	default:
+		return errResp(codeBusy, "接口队列繁忙,稍后重试")
+	}
+}
+
+// startQueueWatch 启动一组消费协程
+func startQueueWatch(app *AutoRoute) {
+	for i := 0; i < RouteOpt.WorkerNum; i++ {
+		go queueWorker(app)
+	}
+	LogDebug(fmt.Sprintf("队列消费协程启动成功, 数量 %d", RouteOpt.WorkerNum))
+}
+
+// queueWorker 单个消费协程: 执行业务方法并把结果回写到请求方
+func queueWorker(app *AutoRoute) {
+	for req := range reqChannel {
+		func() {
+			defer func() {
+				if err := recover(); err != nil {
+					LogErr(fmt.Errorf("handler %s/%s 执行异常: %v", req.HandlerName, req.MethodName, err))
+					deliver(req, errResp(codeInternal, "接口内部错误"))
+				}
+			}()
+			deliver(req, app.FncCall(req))
+		}()
+	}
+}
+
+// deliver 向请求方回写结果, 不阻塞消费协程
+func deliver(req *tool.ReqData, result interface{}) {
+	if req.ResultChan == nil {
+		return
+	}
+	select {
+	case req.ResultChan <- result:
+	default:
+		// 请求方已超时离开, 丢弃结果
+	}
+}
+
+// invoke 核心调度入口: 预处理 -> 参数构造 -> 入队 -> 等待结果
+// 返回 (业务结果, 错误码); 错误码为 codeOK 时 result 即为业务返回值
+func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any, raw []byte, useProto bool) (interface{}, int) {
+	handlerMapMu.RLock()
+	method, ok := AutoHandlerMap[handlerName][methodName]
+	handlerMapMu.RUnlock()
+	// HandlerPre 是预处理函数, 不允许被外部直接调用
+	if !ok || methodName == "HandlerPre" {
+		return errResp(codeNotFound, "接口不存在"), codeNotFound
+	}
+
+	// 预处理: 存在 HandlerPre 且返回 false 时拒绝访问
+	if !a.RunHandlerPre(handlerName, []reflect.Value{reflect.ValueOf(merged)}) {
+		return errResp(codeReject, "接口拒绝访问"), codeReject
+	}
+
+	// 构造业务入参
+	var args []reflect.Value
+	if useProto {
+		if method.Define == nil {
+			return errResp(codeParam, "接口未定义 proto 结构体"), codeParam
+		}
+		newData := reflect.New(method.Define)
+		msg, ok := newData.Interface().(proto.Message)
+		if !ok {
+			return errResp(codeParam, "接口入参未实现 proto.Message"), codeParam
+		}
+		if err := proto.Unmarshal(raw, msg); err != nil {
+			LogWarn(fmt.Sprintf("proto 反序列化失败 %s/%s: %v", handlerName, methodName, err))
+			return errResp(codeParam, "序列化参数错误"), codeParam
+		}
+		args = []reflect.Value{newData}
+	} else if method.InType == nil {
+		// 支持无入参接口
+		args = []reflect.Value{}
+	} else {
+		arg, ok := buildArg(method.InType, merged)
+		if !ok {
+			return errResp(codeParam, "参数格式错误"), codeParam
+		}
+		args = []reflect.Value{arg}
+	}
+
+	req := &tool.ReqData{
+		Open:        true,
+		HandlerName: handlerName,
+		MethodName:  methodName,
+		Param:       args,
+		ResultChan:  make(chan interface{}, 1),
+	}
+	if busy := a.QueueMid(req); busy != nil {
+		return busy, codeBusy
+	}
+
+	// 等待队列消费协程回写结果, 超时返回 code=888
+	ctx, cancel := context.WithTimeout(context.Background(), RouteOpt.Timeout)
+	defer cancel()
+	select {
+	case res := <-req.ResultChan:
+		return res, codeOK
+	case <-ctx.Done():
+		LogDebug(fmt.Sprintf("接口 %s/%s 超时, 返回繁忙提示", handlerName, methodName))
+		return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
+	}
+}
+
+// RunHandlerPre 预处理函数 true 则通过, false 则拦截接口
+func (a *AutoRoute) RunHandlerPre(handlerName string, args []reflect.Value) bool {
+	handlerMapMu.RLock()
+	handler, ok := AutoHandlerMap[handlerName]["HandlerPre"]
+	handlerMapMu.RUnlock()
+	if ok {
+		res, ok := handler.Func(args)
+		if !ok {
+			return false
+		}
+		// 兼容返回 bool 或 *bool 的预处理函数
+		v := reflect.ValueOf(res)
+		if v.Kind() == reflect.Bool {
+			return v.Bool()
+		}
+		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Bool {
+			return v.Elem().Bool()
+		}
+		return false
+	}
+	return true
+}

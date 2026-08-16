@@ -1,24 +1,25 @@
 <div align="center">
 <br/>
 <br/>
-  <h1 align="center">
-    AutoRoute
-  </h1>
-  <p align="center">
-    Gin 框架的自动路由中间件 —— 极速创建 · 极速开发
+  <h1 align="center">AutoRoute</h1>
+  <p align="center">Gin 框架的自动路由中间件 —— 极速创建 · 极速开发</p>
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#目录结构">目录结构</a> ·
+    <a href="#api-概览">API 概览</a> ·
+    <a href="docs/DESIGN.md">设计文档</a> ·
+    <a href="#示例">示例</a>
   </p>
 </div>
 
-## 特性
+## 项目简介
 
-- 注册一个 `struct` 即自动暴露一组接口，路由规则 `/{handler}/{method}`
-- 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON body 自动合并
-- 内置统一请求队列、超时保护、预处理拦截（`HandlerPre`）
-- 兼容 WebSocket 长连接，与 HTTP 共用同一套调度逻辑
-- 支持 proto 动态反序列化
-- 统一错误码：404 / 400 / 401 / 886 / 888 / 500
+AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路由库：
 
-> 详细设计与请求链路见 [设计文档](docs/DESIGN.md)
+- 注册一个 `struct` 即自动暴露一组 HTTP / WebSocket 接口，无需逐个手写路由
+- URL 即接口地址：`/{handlerGroup}/{methodName}`
+- 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON、multipart 自动合并
+- 内置统一请求队列、超时保护、预处理拦截（`HandlerPre`）与统一错误码
 
 ## 快速开始
 
@@ -33,9 +34,7 @@ func main() {
 		InitHandler: func(r *autoRoute.AutoRoute) {
 			r.Register("game", gameHandler{AutoHandler: autoRoute.AutoHandler{}})
 		},
-		Option: autoRoute.RouteOption{
-			Debug: true,
-		},
+		Option: autoRoute.RouteOption{Debug: true},
 	})
 }
 
@@ -50,10 +49,7 @@ func (c gameHandler) HandlerPre(msg map[string]interface{}) bool {
 
 // query 参数 a 会自动匹配到大写 A 的 struct 属性
 func (c gameHandler) Login(msg *loginDefine) interface{} {
-	return c.Suc(map[string]any{
-		"uid":  10000001,
-		"msg":  msg.A,
-	})
+	return c.Suc(map[string]any{"uid": 10000001, "msg": msg.A})
 }
 
 type loginDefine struct {
@@ -62,20 +58,51 @@ type loginDefine struct {
 ```
 
 ```bash
-go run ./cmd/test   # 或直接运行你的 main.go
+go run ./examples/basic
 ```
 
 访问 `http://127.0.0.1:8080/game/Login?token=12306&a=hello` 即可命中 `Login`。
+
+## 目录结构
+
+```text
+autoRoute/
+├── config.go          运行配置 RouteOption 与默认值
+├── server.go          启动流程、全局实例、WebSocket 入口
+├── registry.go        路由表、反射注册与签名校验
+├── dispatcher.go      核心调度：请求队列、消费协程、invoke
+├── transport.go       网络层公共抽象（路径解析、耗时统计）
+├── transport_http.go  HTTP 传输层
+├── transport_ws.go    WebSocket 传输层
+├── params.go          参数合并与结构体映射
+├── response.go        统一错误码与响应构造
+├── log.go             日志工具
+├── tool/              通用工具包（ReqData、线程安全队列、元数据）
+├── examples/          可运行示例
+├── docs/DESIGN.md     设计文档
+└── autoRoute_test.go  单元测试
+```
+
+## API 概览
+
+| API | 说明 |
+| --- | --- |
+| `StartServer(StartOption)` | 启动 HTTP/WS 服务，阻塞运行 |
+| `(*AutoRoute).Register(group, handler)` | 注册 handler 组，自动暴露其导出方法 |
+| `(*AutoRoute).FncCall(*tool.ReqData)` | 按 ReqData 直接执行业务方法 |
+| `(*AutoRoute).QueueMid(*tool.ReqData)` | 投递请求到全局队列（满则返回 886） |
+| `(*AutoHandler).Suc(data)` | 包装成功响应 `{code:200, data}` |
+| `FormatParam(map, struct)` | 手动把 map 映射到结构体 |
 
 ## 配置项
 
 ```go
 type RouteOption struct {
-	Debug    bool          // Debug 详细日志（默认 false）
-	UseProto bool          // 接口接参使用 protoBuf
-	Timeout  time.Duration // 接口超时（默认 8s）
-	QueueSize int          // 请求队列容量（默认 10）
-	WorkerNum int          // 队列消费协程数（默认 CPU 核数）
+	Debug     bool          // Debug 详细日志（默认 false）
+	UseProto  bool          // 接口接参使用 protoBuf
+	Timeout   time.Duration // 接口超时（默认 8s）
+	QueueSize int           // 请求队列容量（默认 10）
+	WorkerNum int           // 队列消费协程数（默认 CPU 核数）
 }
 ```
 
@@ -99,4 +126,27 @@ type RouteOption struct {
 { "handle": "game/Login", "req_id": 1, "data": { "token": "12306", "a": "hello" } }
 ```
 
-响应会原样带回 `req_id`。
+响应会原样带回 `req_id`，消息格式见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
+
+## 示例
+
+- [examples/basic](examples/basic/main.go) — 基础 HTTP 服务（含预处理与参数映射）
+- [examples/queue](examples/queue/main.go) — 线程安全队列用法
+- [examples/chan](examples/chan/main.go) — 协程通道示例
+- [examples/metadata](examples/metadata/main.go) — 函数元数据导入导出
+
+## 开发
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+## 文档
+
+- [设计文档](docs/DESIGN.md)：架构、请求链路、队列模型、注册规则、错误码约定
+
+## License
+
+[MIT](LICENSE)
