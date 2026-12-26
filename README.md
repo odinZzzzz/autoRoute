@@ -61,7 +61,7 @@ type loginDefine struct {
 go run ./examples/basic
 ```
 
-访问 `http://127.0.0.1:8080/game/Login?token=12306&a=hello` 即可命中 `Login`。
+仓库自带的 `examples/basic` 注册的是 `demo/Test`，访问 `http://127.0.0.1:8080/demo/Test?a=hello`。上面的自定义 `gameHandler` 示例需保存为自己的 Go 程序运行，其地址才是 `/game/Login?token=12306&a=hello`。
 
 ## 目录结构
 
@@ -116,17 +116,17 @@ type RouteOption struct {
 | 404 | 接口不存在 |
 | 500 | 业务方法 panic |
 | 886 | 队列繁忙，请稍后重试 |
-| 888 | 接口超时 |
+| 888 | 等待结果超时（不代表业务未执行；有副作用的操作勿盲目重试） |
 
 ## WebSocket
 
 连接 `ws://127.0.0.1:8080/ws`，发送：
 
 ```json
-{ "handle": "game/Login", "req_id": 1, "data": { "token": "12306", "a": "hello" } }
+{ "handle": "demo/Test", "req_id": 1, "data": "eyJhIjoiaGVsbG8ifQ==" }
 ```
 
-响应会原样带回 `req_id`，消息格式见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
+`data` 由 Go 的 `[]byte` 序列化为 Base64；以上为 `{"a":"hello"}` 的 UTF-8 字节编码。响应会原样带回 `req_id`，消息格式见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
 
 ## 示例
 
@@ -149,4 +149,4 @@ go test ./...
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)

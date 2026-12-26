@@ -49,17 +49,31 @@ func (slowHandler) Fast(msg map[string]interface{}) interface{} {
 // bootQueue 重置全局队列环境,每个测试独立调用
 func bootQueue(t *testing.T, timeout time.Duration, queueSize, workerNum int) {
 	t.Helper()
+	previousOpt, previousQueue, previousApp := RouteOpt, reqChannel, App
 	RouteOpt = RouteOption{Timeout: timeout, QueueSize: queueSize, WorkerNum: workerNum}
 	reqChannel = make(chan *tool.ReqData, queueSize)
 	App = &AutoRoute{}
+	queue, app := reqChannel, App
+	var workers sync.WaitGroup
 	for i := 0; i < workerNum; i++ {
-		go queueWorker(App)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			queueWorker(app)
+		}()
 	}
+	t.Cleanup(func() {
+		close(queue)
+		workers.Wait()
+		RouteOpt, reqChannel, App = previousOpt, previousQueue, previousApp
+	})
 }
 
 func clearGroup(t *testing.T, groups ...string) {
 	t.Helper()
 	t.Cleanup(func() {
+		handlerMapMu.Lock()
+		defer handlerMapMu.Unlock()
 		for _, g := range groups {
 			delete(AutoHandlerMap, g)
 		}
