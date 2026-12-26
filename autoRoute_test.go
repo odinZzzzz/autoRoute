@@ -1,6 +1,7 @@
 package autoRoute
 
 import (
+	"encoding/json"
 	"reflect"
 	"sync"
 	"testing"
@@ -179,19 +180,44 @@ func TestQueueFullReturnsBusy(t *testing.T) {
 	(&AutoRoute{}).Register("t_busy", slowHandler{})
 	clearGroup(t, "t_busy")
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		App.invoke("t_busy", "Slow", map[string]any{}, nil, false)
-	}()
-	time.Sleep(100 * time.Millisecond)
+	// 0 workers: fill the bounded queue synchronously, without a producer
+	// goroutine, sleeps, or a race between test cleanup and a late enqueue.
+	queued := &tool.ReqData{HandlerName: "t_busy", MethodName: "Slow"}
+	if err := App.QueueMid(queued); err != nil {
+		t.Fatalf("expected first request to be admitted, got %v", err)
+	}
+	if len(reqChannel) != 1 {
+		t.Fatalf("expected the queue to be full, got %d", len(reqChannel))
+	}
 
 	_, code := App.invoke("t_busy", "Slow", map[string]any{}, nil, false)
 	if code != codeBusy {
 		t.Fatalf("expected codeBusy, got %d", code)
 	}
-	wg.Wait()
+	if len(reqChannel) != 1 {
+		t.Fatalf("rejected request changed queue length: %d", len(reqChannel))
+	}
+	if got := <-reqChannel; got != queued {
+		t.Fatal("rejected request displaced the previously admitted request")
+	}
+}
+
+func TestWSRequestBase64Payload(t *testing.T) {
+	var req wsParam
+	wire := []byte(`{"handle":"demo/Test","req_id":1,"data":"eyJhIjoiaGVsbG8ifQ=="}`)
+	if err := json.Unmarshal(wire, &req); err != nil {
+		t.Fatalf("decode documented WebSocket request: %v", err)
+	}
+	if req.Handle != "demo/Test" || req.ReqId != 1 {
+		t.Fatalf("handle/request ID mismatch: %#v", req)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(req.Data, &payload); err != nil || payload["a"] != "hello" {
+		t.Fatalf("Base64 data must decode to JSON parameters: %v, %v", payload, err)
+	}
+	if err := json.Unmarshal([]byte(`{"handle":"demo/Test","req_id":1,"data":{"a":"hello"}}`), &wsParam{}); err == nil {
+		t.Fatal("JSON object must not be accepted as the []byte wire field")
+	}
 }
 
 func TestFncCallNotFound(t *testing.T) {

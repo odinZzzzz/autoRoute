@@ -65,17 +65,17 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 消息格式：
 
 ```json
-{ "handle": "demo/Login", "req_id": 1, "data": { ... } }
+{ "handle": "demo/Test", "req_id": 1, "data": "eyJhIjoiaGVsbG8ifQ==" }
 ```
 
 - `handle`：`handlerName/methodName`，缺少 `/` 返回 `404`；
 - `req_id`：原样带回响应，用于客户端关联请求；
-- `data`：非 proto 模式下为 JSON 对象，自动转为参数 map；proto 模式下为 proto 二进制字节。
+- `data`：线上 JSON 字段为 Base64 字符串（Go 类型 `[]byte`），以上解码后为 `{"a":"hello"}`。非 proto 模式下，解码后的字节再解析为参数 map；proto 模式下，解码后的字节交给 `proto.Unmarshal`。直接传 JSON 对象不符合该字段的类型。
 
-响应格式：
+响应格式（业务字段示意）：
 
 ```json
-{ "req_id": 1, "data": { "code": 200, ... } }
+{ "req_id": 1, "data": { "code": 200, "data": { "msg1": "hello" } } }
 ```
 
 ### 3.4 参数适配规则
@@ -134,7 +134,7 @@ func (c gameHandler) Login(msg *game.LoginDefine) interface{} {
 ### 5.1 设计目标
 
 - 有界队列：避免瞬时流量打爆服务，队列满直接快速失败（`886`）；
-- 超时隔离：单个接口慢不会无限挂起调用方（`888`）；
+- 超时隔离：单个接口慢不会无限挂起调用方（`888`）。`886` 表示未入队，`888` 表示已入队但等待结果超时；等待超时不会取消已入队的 handler，有副作用的操作不能据此认定未执行或直接重试；
 - 协程存活：业务 panic 由消费协程 recover，不影响其他请求；
 - 结果回写不阻塞：消费协程用容量 1 的 `ResultChan` + `select-default` 回写，请求方超时离开也不会把消费协程卡死。
 
@@ -153,7 +153,7 @@ default:
 func deliver(req *tool.ReqData, result interface{}) {
     select {
     case req.ResultChan <- result:
-    default: // 请求方已超时，丢弃结果
+    default: // 缓冲区已满，不阻塞消费协程
     }
 }
 
