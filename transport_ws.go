@@ -41,7 +41,15 @@ func (a *AutoRoute) RouteWSMid(conn *websocket.Conn, msgType int, p []byte) {
 	var merged map[string]any
 	if !RouteOpt.UseProto {
 		merged = make(map[string]any)
-		_ = json.Unmarshal(param.Data, &merged)
+		// Keep the empty-payload convention, but never dispatch an invalid or
+		// partially decoded JSON object. JSON null also yields a nil map.
+		if len(param.Data) > 0 {
+			if err := json.Unmarshal(param.Data, &merged); err != nil || merged == nil {
+				LogWarn("WS 参数格式错误: data 必须编码 JSON 对象")
+				SendWSMsg(conn, websocket.TextMessage, errResp(codeParam, "参数格式错误"), param)
+				return
+			}
+		}
 	}
 
 	res, _ := a.invoke(handlerName, methodName, merged, param.Data, RouteOpt.UseProto)
