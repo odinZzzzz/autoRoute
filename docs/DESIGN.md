@@ -70,7 +70,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 
 - `handle`：`handlerName/methodName`，缺少 `/` 返回 `404`；
 - `req_id`：原样带回响应，用于客户端关联请求；
-- `data`：线上 JSON 字段为 Base64 字符串（Go 类型 `[]byte`），以上解码后为 `{"a":"hello"}`。非 proto 模式下，解码后的字节再解析为参数 map；proto 模式下，解码后的字节交给 `proto.Unmarshal`。直接传 JSON 对象不符合该字段的类型。
+- `data`：线上 JSON 字段为 Base64 字符串（Go 类型 `[]byte`），以上解码后为 `{"a":"hello"}`。非 proto 模式下，解码后的字节再解析为参数 map；proto 模式下，解码后的字节交给 `proto.Unmarshal`。直接传 JSON 对象不符合该字段的类型。非 proto 模式下，非空字节必须解码为完整 JSON 对象；无效 JSON、数组、标量及 JSON null 返回 `401`，且不会进入预处理或业务方法。省略 `data`、空字节或外层 `data:null` 仍按空参数处理。
 
 响应格式（业务字段示意）：
 
