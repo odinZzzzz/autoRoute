@@ -49,17 +49,30 @@ func (slowHandler) Fast(msg map[string]interface{}) interface{} {
 // bootQueue 重置全局队列环境,每个测试独立调用
 func bootQueue(t *testing.T, timeout time.Duration, queueSize, workerNum int) {
 	t.Helper()
+	prevOpt, prevQueue, prevApp, prevGroups := RouteOpt, reqChannel, App, groupChannels
 	RouteOpt = RouteOption{Timeout: timeout, QueueSize: queueSize, WorkerNum: workerNum}
-	reqChannel = make(chan *tool.ReqData, queueSize)
-	App = &AutoRoute{}
+	queue, app := make(chan *tool.ReqData, queueSize), &AutoRoute{}
+	reqChannel, App, groupChannels = queue, app, nil
+	var wg sync.WaitGroup
+	wg.Add(workerNum)
 	for i := 0; i < workerNum; i++ {
-		go queueWorker(App)
+		go func() {
+			defer wg.Done()
+			queueWorker(app, queue)
+		}()
 	}
+	t.Cleanup(func() {
+		close(queue)
+		wg.Wait()
+		RouteOpt, reqChannel, App, groupChannels = prevOpt, prevQueue, prevApp, prevGroups
+	})
 }
 
 func clearGroup(t *testing.T, groups ...string) {
 	t.Helper()
 	t.Cleanup(func() {
+		handlerMapMu.Lock()
+		defer handlerMapMu.Unlock()
 		for _, g := range groups {
 			delete(AutoHandlerMap, g)
 		}
@@ -165,19 +178,15 @@ func TestQueueFullReturnsBusy(t *testing.T) {
 	(&AutoRoute{}).Register("t_busy", slowHandler{})
 	clearGroup(t, "t_busy")
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		App.invoke("t_busy", "Slow", map[string]any{}, nil, false)
-	}()
-	time.Sleep(100 * time.Millisecond)
+	// 没有消费者，直接填满队列，避免等待超时和依赖调度时序。
+	if busy := App.QueueMid(&tool.ReqData{}); busy != nil {
+		t.Fatalf("first enqueue failed: %v", busy)
+	}
 
 	_, code := App.invoke("t_busy", "Slow", map[string]any{}, nil, false)
 	if code != codeBusy {
 		t.Fatalf("expected codeBusy, got %d", code)
 	}
-	wg.Wait()
 }
 
 func TestFncCallNotFound(t *testing.T) {

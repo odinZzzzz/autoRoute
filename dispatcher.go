@@ -12,6 +12,20 @@ import (
 // reqChannel 全局有界请求队列
 var reqChannel chan *tool.ReqData
 
+// groupChannels 按 handler 分组的独立队列（仅 RouteOpt.Groups 中配置的组会有）。
+// startQueueWatch 在开始监听前写入；之后只读。
+var groupChannels map[string]chan *tool.ReqData
+
+// queueFor 返回该 handler 应使用的队列：配置了独立分组队列就用它，否则回落全局队列。
+func queueFor(handlerName string) chan *tool.ReqData {
+	if groupChannels != nil {
+		if q, ok := groupChannels[handlerName]; ok {
+			return q
+		}
+	}
+	return reqChannel
+}
+
 // FncCall 根据 ReqData 执行注册的业务方法, 供队列消费协程调用
 func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 	handlerMapMu.RLock()
@@ -28,11 +42,12 @@ func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 
 // QueueMid 将请求投递到全局队列, 队列满时返回 code=886
 func (a *AutoRoute) QueueMid(req *tool.ReqData) interface{} {
-	if reqChannel == nil {
+	q := queueFor(req.HandlerName)
+	if q == nil {
 		return errResp(codeInternal, "服务未启动")
 	}
 	select {
-	case reqChannel <- req:
+	case q <- req:
 		return nil
 	default:
 		return errResp(codeBusy, "接口队列繁忙,稍后重试")
@@ -42,14 +57,36 @@ func (a *AutoRoute) QueueMid(req *tool.ReqData) interface{} {
 // startQueueWatch 启动一组消费协程
 func startQueueWatch(app *AutoRoute) {
 	for i := 0; i < RouteOpt.WorkerNum; i++ {
-		go queueWorker(app)
+		go queueWorker(app, reqChannel)
 	}
 	LogDebug(fmt.Sprintf("队列消费协程启动成功, 数量 %d", RouteOpt.WorkerNum))
+
+	// 按 handler 分组的独立队列（隔离限流）：每组自己的容量与消费协程数
+	if len(RouteOpt.Groups) == 0 {
+		return
+	}
+	groupChannels = make(map[string]chan *tool.ReqData, len(RouteOpt.Groups))
+	for group, opt := range RouteOpt.Groups {
+		size := opt.QueueSize
+		if size <= 0 {
+			size = RouteOpt.QueueSize
+		}
+		workers := opt.WorkerNum
+		if workers <= 0 {
+			workers = RouteOpt.WorkerNum
+		}
+		ch := make(chan *tool.ReqData, size)
+		groupChannels[group] = ch
+		for i := 0; i < workers; i++ {
+			go queueWorker(app, ch)
+		}
+		LogDebug(fmt.Sprintf("队列消费协程启动成功, 分组 %s 数量 %d", group, workers))
+	}
 }
 
 // queueWorker 单个消费协程: 执行业务方法并把结果回写到请求方
-func queueWorker(app *AutoRoute) {
-	for req := range reqChannel {
+func queueWorker(app *AutoRoute, queue <-chan *tool.ReqData) {
+	for req := range queue {
 		func() {
 			defer func() {
 				if err := recover(); err != nil {
@@ -92,7 +129,10 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 
 	// 构造业务入参
 	var args []reflect.Value
-	if useProto {
+	if method.InType == nil {
+		// 无入参接口在两种模式下都无需解码。
+		args = nil
+	} else if useProto {
 		if method.Define == nil {
 			return errResp(codeParam, "接口未定义 proto 结构体"), codeParam
 		}
@@ -106,9 +146,6 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 			return errResp(codeParam, "序列化参数错误"), codeParam
 		}
 		args = []reflect.Value{newData}
-	} else if method.InType == nil {
-		// 支持无入参接口
-		args = []reflect.Value{}
 	} else {
 		arg, ok := buildArg(method.InType, merged)
 		if !ok {

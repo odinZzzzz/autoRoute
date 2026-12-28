@@ -65,17 +65,17 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 消息格式：
 
 ```json
-{ "handle": "demo/Login", "req_id": 1, "data": { ... } }
+{ "handle": "demo/Test", "req_id": 1, "data": { "a": "hello" } }
 ```
 
 - `handle`：`handlerName/methodName`，缺少 `/` 返回 `404`；
-- `req_id`：原样带回响应，用于客户端关联请求；
-- `data`：非 proto 模式下为 JSON 对象，自动转为参数 map；proto 模式下为 proto 二进制字节。
+- `req_id`：传入的整数原样带回（包括 `0`）；省略时响应也省略；
+- `data`：普通模式下传 JSON 对象，也兼容旧客户端的 Base64 编码 JSON。省略或传 `null` 等同空参数。proto 模式下传 Protobuf 二进制字节的 Base64 字符串。数据解析失败返回 `401`，后续请求仍可使用同一连接。
 
 响应格式：
 
 ```json
-{ "req_id": 1, "data": { "code": 200, ... } }
+{ "req_id": 1, "data": { "code": 200, "data": { "msg1": "hello" } } }
 ```
 
 ### 3.4 参数适配规则
@@ -99,7 +99,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 - 仅接受 `struct` 或 `struct` 指针；
 - `AutoHandler` 上定义的辅助方法（如 `Suc`）不会被注册成业务接口；
 - `HandlerPre` 被注册为预处理函数，外部 URL 不可直接调用；
-- 指针接收者的方法需要以指针形式注册（`&xxxHandler{}`）。
+- 指针接收者的方法需要以指针形式注册（`&xxxHandler{}`）。注册时缓存绑定接收者的方法，调用时直接执行；同名组重新注册时更新绑定。
 
 注册期会对方法签名做校验，非法签名直接跳过并输出启动警告（快速失败），避免请求阶段才 panic：
 
@@ -209,7 +209,7 @@ examples/          可运行示例（basic / queue / chan / metadata）
 ## 8. 已知限制与后续规划
 
 - proto 模式仅支持入参反序列化，响应仍按 JSON 序列化返回；
-- 全局单一队列，暂不支持按 handler 隔离限流与优先级；
+- 已支持按 handler 分组的独立队列（`RouteOption.Groups`：每组独立 `QueueSize`/`WorkerNum`，隔离限流——一个慢组打满自己的队列不会占用全局队列与其他组 worker；未配置的组仍走全局队列）；优先级队列尚未实现；
 - `Timeout` 触发后业务方法仍会执行完毕（结果被丢弃），不支持真正取消；
-- 未内置优雅停机，`ListenAndServe` 返回错误即 `log.Fatal`；
+- 优雅停机已支持：`StartOption.ShutdownTimeout`（默认 5s）+ SIGINT/SIGTERM 或 `StartOption.Stop` 关闭 → `http.Server.Shutdown` 停止接收新请求并等待在途 HTTP 请求完成（WebSocket 长连接不在 Shutdown 等待范围内）；其他 `ListenAndServe` 错误仍 `log.Fatal`；
 - WS 鉴权依赖业务侧 `HandlerPre`，框架不维护连接级登录态。

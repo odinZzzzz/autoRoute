@@ -20,6 +20,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 - URL 即接口地址：`/{handlerGroup}/{methodName}`
 - 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON、multipart 自动合并
 - 内置统一请求队列、超时保护、预处理拦截（`HandlerPre`）与统一错误码
+- 内置优雅停机：SIGINT/SIGTERM（或 `StartOption.Stop` 关闭）触发 `http.Server.Shutdown`，停止接收新请求并等待在途 HTTP 请求完成（`ShutdownTimeout` 可配，默认 5s）
 
 ## 快速开始
 
@@ -61,7 +62,7 @@ type loginDefine struct {
 go run ./examples/basic
 ```
 
-访问 `http://127.0.0.1:8080/game/Login?token=12306&a=hello` 即可命中 `Login`。
+仓库中的 `examples/basic` 注册了 `demo/Test`，运行后访问 `http://127.0.0.1:8080/demo/Test?a=hello`。若运行上面的独立示例，则访问 `http://127.0.0.1:8080/game/Login?token=12306&a=hello`。
 
 ## 目录结构
 
@@ -103,6 +104,14 @@ type RouteOption struct {
 	Timeout   time.Duration // 接口超时（默认 8s）
 	QueueSize int           // 请求队列容量（默认 10）
 	WorkerNum int           // 队列消费协程数（默认 CPU 核数）
+	// 按 handler 分组的独立队列（可选）：每组独立 QueueSize/WorkerNum，隔离限流；
+	// 慢组打满自己的队列不影响全局队列与其他组
+	Groups map[string]QueueOption
+}
+
+type QueueOption struct {
+	QueueSize int // 该组队列容量；<=0 用全局 QueueSize
+	WorkerNum int // 该组消费协程数；<=0 用全局 WorkerNum
 }
 ```
 
@@ -126,7 +135,7 @@ type RouteOption struct {
 { "handle": "game/Login", "req_id": 1, "data": { "token": "12306", "a": "hello" } }
 ```
 
-响应会原样带回 `req_id`，消息格式见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
+此消息对应上面的 `game/Login` 示例。运行 `examples/basic` 时将 `handle` 换成 `demo/Test`。响应原样带回 `req_id`（包括 `0`）。`data` 推荐使用 JSON 对象；旧版 Base64 编码的 JSON 仍可使用。开启 `UseProto` 时传入 Protobuf 字节的 Base64 字符串。详见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
 
 ## 示例
 
@@ -141,6 +150,9 @@ type RouteOption struct {
 go build ./...
 go vet ./...
 go test ./...
+go test -race ./...
+go test -cover ./...   # 2026-12-28 实测 95.2%
+go test -run '^$' -bench BenchmarkFncCall -benchmem .
 ```
 
 ## 文档

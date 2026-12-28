@@ -26,15 +26,16 @@ type BaseHandler struct {
 
 // handlerData 单个已注册方法的元数据
 type handlerData struct {
-	Name    string       // 注册的方法名
-	Define  reflect.Type // 结构体指针入参指向的类型(用于 proto 反序列化)
-	InType  reflect.Type // 业务方法第一个入参类型(用于参数适配)
-	Handler interface{}  // 持有该方法的 handler 实例
+	Name    string        // 注册的方法名
+	Define  reflect.Type  // 结构体指针入参指向的类型(用于 proto 反序列化)
+	InType  reflect.Type  // 业务方法第一个入参类型(用于参数适配)
+	Handler interface{}   // 持有该方法的 handler 实例
+	bound   reflect.Value // 注册时绑定接收者，调用时无需再按名称查找
 }
 
 // Func 反射调用业务方法,返回第一个返回值
 func (h *handlerData) Func(args []reflect.Value) (interface{}, bool) {
-	results := reflect.ValueOf(h.Handler).MethodByName(h.Name).Call(args)
+	results := h.bound.Call(args)
 	if len(results) == 0 {
 		return nil, false
 	}
@@ -49,11 +50,8 @@ func (a *AutoRoute) Register(group string, handler interface{}) {
 // registerHandler 反射扫描 handler 的导出方法并注册, 非法签名在注册期直接跳过(快速失败)
 func (a *AutoRoute) registerHandler(group string, handler interface{}) map[string]handlerData {
 	val := reflect.ValueOf(handler)
-	// 兼容传入指针
-	if val.Kind() == reflect.Ptr {
-		val = val.Elem()
-	}
-	if !val.IsValid() || val.Kind() != reflect.Struct {
+	// 校验底层类型，但保留指针的方法集及原始接收者。
+	if reflect.Indirect(val).Kind() != reflect.Struct {
 		LogWarn(fmt.Sprintf("注册 %s 失败: 仅支持注册 struct 或 struct 指针", group))
 		return nil
 	}
@@ -68,6 +66,10 @@ func (a *AutoRoute) registerHandler(group string, handler interface{}) map[strin
 			continue
 		}
 		mType := method.Type
+		if method.Name == "HandlerPre" && !validPreSignature(mType) {
+			LogWarn(fmt.Sprintf("跳过 %s.HandlerPre: 签名须为 func(map[string]interface{}) (bool|*bool)", group))
+			continue
+		}
 		if mType.NumIn() > 2 {
 			LogWarn(fmt.Sprintf("跳过 %s.%s: 业务方法最多支持一个入参", group, method.Name))
 			continue
@@ -75,15 +77,11 @@ func (a *AutoRoute) registerHandler(group string, handler interface{}) map[strin
 		hData := handlerData{
 			Name:    method.Name,
 			Handler: handler,
+			bound:   val.Method(i),
 		}
 		if mType.NumIn() == 2 {
 			inType := mType.In(1)
-			if method.Name == "HandlerPre" {
-				if !validPreSignature(mType) {
-					LogWarn(fmt.Sprintf("跳过 %s.HandlerPre: 签名须为 func(map[string]interface{}) (bool|*bool)", group))
-					continue
-				}
-			} else if !validMethodSignature(group, method.Name, inType) {
+			if method.Name != "HandlerPre" && !validMethodSignature(group, method.Name, inType) {
 				continue
 			}
 			hData.InType = inType
@@ -103,13 +101,17 @@ func (a *AutoRoute) registerHandler(group string, handler interface{}) map[strin
 
 // isHelperMethod 判断方法是否定义在框架自带的 AutoHandler 上
 func isHelperMethod(name string) bool {
-	t := reflect.TypeOf(AutoHandler{})
+	t := reflect.TypeOf((*AutoHandler)(nil))
 	_, ok := t.MethodByName(name)
 	return ok
 }
 
 // validMethodSignature 校验业务方法入参类型
 func validMethodSignature(group, name string, inType reflect.Type) bool {
+	if RouteOpt.UseProto && (inType.Kind() != reflect.Ptr || !inType.Implements(protoMessageType)) {
+		LogWarn(fmt.Sprintf("跳过 %s.%s: UseProto 模式下入参 %s 必须是实现 proto.Message 的结构体指针", group, name, inType))
+		return false
+	}
 	switch inType.Kind() {
 	case reflect.Map:
 		if inType != reflect.TypeOf(map[string]interface{}{}) {
@@ -118,18 +120,10 @@ func validMethodSignature(group, name string, inType reflect.Type) bool {
 		}
 		return true
 	case reflect.Struct:
-		if RouteOpt.UseProto {
-			LogWarn(fmt.Sprintf("跳过 %s.%s: UseProto 模式下入参须为 *struct(proto.Message)", group, name))
-			return false
-		}
 		return true
 	case reflect.Ptr:
 		if inType.Elem().Kind() != reflect.Struct {
 			LogWarn(fmt.Sprintf("跳过 %s.%s: 指针入参仅支持结构体指针", group, name))
-			return false
-		}
-		if RouteOpt.UseProto && !inType.Elem().Implements(protoMessageType) {
-			LogWarn(fmt.Sprintf("跳过 %s.%s: UseProto 模式下入参 %s 必须实现 proto.Message", group, name, inType))
 			return false
 		}
 		return true
@@ -141,11 +135,7 @@ func validMethodSignature(group, name string, inType reflect.Type) bool {
 
 // validPreSignature 校验 HandlerPre 签名: 入参 map[string]interface{}, 返回值 bool 或 *bool
 func validPreSignature(mType reflect.Type) bool {
-	inType := mType.In(1)
-	if inType.Kind() != reflect.Map || inType != reflect.TypeOf(map[string]interface{}{}) {
-		return false
-	}
-	if mType.NumOut() != 1 {
+	if mType.NumIn() != 2 || mType.In(1) != reflect.TypeOf(map[string]interface{}{}) || mType.NumOut() != 1 {
 		return false
 	}
 	outType := mType.Out(0)

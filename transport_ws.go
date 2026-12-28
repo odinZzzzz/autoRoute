@@ -10,15 +10,40 @@ import (
 
 // wsParam WebSocket 业务消息格式
 type wsParam struct {
-	Handle string `json:"handle,omitempty"`
-	ReqId  int    `json:"req_id,omitempty"`
-	Data   []byte `json:"data,omitempty"`
+	Handle string          `json:"handle,omitempty"`
+	ReqId  *int            `json:"req_id,omitempty"`
+	Data   json.RawMessage `json:"data,omitempty"`
 }
 
-// wsRepose WebSocket 响应格式
-type wsRepose struct {
-	ReqId int `json:"req_id,omitempty"`
-	Data  any `json:"data,omitempty"`
+// wsResponse 保留显式的 req_id: 0，未传 ID 时省略该字段。
+type wsResponse struct {
+	ReqId *int `json:"req_id,omitempty"`
+	Data  any  `json:"data,omitempty"`
+}
+
+// 普通请求直接传 JSON 对象，也兼容旧客户端把 JSON 字节编码成 Base64 字符串。
+// Protobuf 字节保持原样，交由 invoke 按方法类型解码。
+func decodeWSData(data json.RawMessage, useProto bool) (map[string]any, []byte, error) {
+	if len(data) > 0 && (useProto || data[0] == '"') {
+		var raw []byte
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, nil, err
+		}
+		if useProto {
+			return nil, raw, nil
+		}
+		data = raw
+	}
+	var params map[string]any
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &params); err != nil {
+			return nil, nil, err
+		}
+	}
+	if params == nil {
+		params = make(map[string]any)
+	}
+	return params, nil, nil
 }
 
 // RouteWSMid WebSocket 传输层: 解析消息、调用核心调度、回写响应
@@ -38,13 +63,13 @@ func (a *AutoRoute) RouteWSMid(conn *websocket.Conn, msgType int, p []byte) {
 	}
 	start := time.Now()
 
-	var merged map[string]any
-	if !RouteOpt.UseProto {
-		merged = make(map[string]any)
-		_ = json.Unmarshal(param.Data, &merged)
+	merged, raw, err := decodeWSData(param.Data, RouteOpt.UseProto)
+	if err != nil {
+		SendWSMsg(conn, websocket.TextMessage, errResp(codeParam, "WS 参数格式错误"), param)
+		return
 	}
 
-	res, _ := a.invoke(handlerName, methodName, merged, param.Data, RouteOpt.UseProto)
+	res, _ := a.invoke(handlerName, methodName, merged, raw, RouteOpt.UseProto)
 
 	logRequest(handlerName, methodName, start)
 	SendWSMsg(conn, websocket.TextMessage, res, param)
@@ -52,7 +77,7 @@ func (a *AutoRoute) RouteWSMid(conn *websocket.Conn, msgType int, p []byte) {
 
 // SendWSMsg 序列化并回写 WebSocket 响应
 func SendWSMsg(conn *websocket.Conn, messageType int, res interface{}, param wsParam) {
-	resData, err := json.Marshal(wsRepose{
+	resData, err := json.Marshal(wsResponse{
 		ReqId: param.ReqId,
 		Data:  res,
 	})
