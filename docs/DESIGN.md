@@ -7,6 +7,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 - 注册一个 `struct` 即自动暴露一组 HTTP / WebSocket 接口，无需逐个手写路由；
 - URL 即接口地址：`/{handlerGroup}/{methodName}`；
 - 请求参数自动适配业务方法入参（`map`、结构体、结构体指针、proto 结构体）；
+- 支持在业务入参前声明 `context.Context`，超时/请求取消时触发协作式取消；
 - 内置统一请求队列、超时保护、预处理拦截与统一错误码。
 
 目标场景是“极速开发”，把路由注册、参数绑定、队列调度这些样板逻辑收敛到框架内部。
@@ -52,12 +53,12 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 1. 按 `/` 切分 URL，取 `handlerName`、`methodName`，路径不足两段直接放行；
 2. 非 proto 模式：合并 form / JSON body 与 query 参数，query 优先级最高；
 3. proto 模式：保留原始 body 字节，仅解析 query/form 供预处理使用；
-4. 调用 `invoke`：
+4. 调用 `invokeContext(c.Request.Context(), ...)`：
    - 方法不存在或直接调用 `HandlerPre` → `404`；
    - `HandlerPre` 返回 false → `400` 拦截；
    - 构造入参：`map` 直传 / 结构体按字段名（首字母自动大写）映射 / proto 反序列化；
-   - 投递队列，投递失败（队列满）→ `886`；
-   - 等待结果或超时 → `888`；
+   - 创建带 `RouteOption.Timeout` deadline、以 HTTP 请求 ctx 为父的 ctx，注入 `ReqData.Ctx`；投递队列，投递失败（队列满）→ `886`；
+   - 等待结果或超时/父 ctx 取消 → `888`；超时或取消时 `cancel()`，声明了 ctx 首参的业务方法会收到 `ctx.Done()`；
 5. `SendMsg` 以 HTTP 200 + JSON 返回。
 
 ### 3.3 WebSocket 链路 `RouteWSMid`
@@ -92,6 +93,8 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 不支持的入参类型返回 `401 参数格式错误`。方法可以没有返回值，此时框架回写 `nil`。
 参数合并支持 query、form-urlencoded、multipart/form-data 文本字段与 JSON body，query 优先级最高。
 
+业务方法可在业务入参前声明 `context.Context`（也可只有 ctx：`func(ctx context.Context) interface{}`）。该 ctx 不占业务入参名额，由调度层注入并带 `RouteOption.Timeout` deadline。超时触发 `ctx.Done()`；HTTP 入口把 `c.Request.Context()` 作为父 ctx（客户端断开即取消）；WebSocket 入口以 `context.Background()` 为父（只受 `Timeout` 约束）。业务方法应把 ctx 继续传给下游 IO/查询以真正提前退出；未声明 ctx 的旧方法无法被强制中断，仍会执行完毕（结果丢弃），worker 不会因此退出。
+
 ## 4. 注册与反射规则
 
 `Register(group, handler)` 通过反射扫描 handler 的导出方法：
@@ -103,7 +106,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 
 注册期会对方法签名做校验，非法签名直接跳过并输出启动警告（快速失败），避免请求阶段才 panic：
 
-- 业务方法最多一个入参；
+- 业务方法可选前置 `context.Context`，之后最多一个业务入参；ctx 必须是接收者之后的第一个参数；
 - 入参只支持 `map[string]interface{}`、结构体、结构体指针（`UseProto=true` 时必须是实现 `proto.Message` 的结构体指针）；
 - `HandlerPre` 签名必须是 `func(map[string]interface{}) (bool | *bool)`。
 
@@ -125,6 +128,12 @@ func (c gameHandler) HandlerPre(msg map[string]interface{}) bool {
 func (c gameHandler) Login(msg *game.LoginDefine) interface{} {
     return c.Suc(map[string]any{"uid": 10000001, "msg": msg.A})
 }
+
+// 可选 ctx：超时或 HTTP 请求断开时 ctx.Done() 关闭
+func (c gameHandler) Wait(ctx context.Context, msg *game.LoginDefine) interface{} {
+    <-ctx.Done()
+    return map[string]any{"code": 888, "msg": ctx.Err().Error()}
+}
 ```
 
 请求 `GET /game/Login?token=12306&a=hello` 即可命中 `Login`。
@@ -135,6 +144,7 @@ func (c gameHandler) Login(msg *game.LoginDefine) interface{} {
 
 - 有界队列：避免瞬时流量打爆服务，队列满直接快速失败（`886`）；
 - 超时隔离：单个接口慢不会无限挂起调用方（`888`）；
+- 协作式取消：声明 `context.Context` 首参的方法在超时或请求取消时收到 `ctx.Done()`，可以提前停止下游工作；
 - 协程存活：业务 panic 由消费协程 recover，不影响其他请求；
 - 结果回写不阻塞：消费协程用容量 1 的 `ResultChan` + `select-default` 回写，请求方超时离开也不会把消费协程卡死。
 
@@ -158,6 +168,9 @@ func deliver(req *tool.ReqData, result interface{}) {
 }
 
 // 调用方：select 等待结果或超时
+ctx, cancel := context.WithTimeout(parent, RouteOpt.Timeout)
+defer cancel()
+req.Ctx = ctx // 消费协程把它传给声明了 ctx 首参的业务方法
 select {
 case res := <-req.ResultChan:
     return res, codeOK
@@ -174,7 +187,7 @@ case <-ctx.Done():
 | --- | --- | --- |
 | `RouteOption.QueueSize` | 10 | 全局队列容量 |
 | `RouteOption.WorkerNum` | CPU 核数 | 消费协程数 |
-| `RouteOption.Timeout` | 8s | 单接口等待结果的最长耗时 |
+| `RouteOption.Timeout` | 8s | 单接口排队+执行的最长耗时；到点时取消注入的 ctx（协作式） |
 
 ## 6. 错误码约定
 
@@ -186,7 +199,7 @@ case <-ctx.Done():
 | 404 | 接口或 handler 不存在 |
 | 500 | 业务方法 panic，由消费协程兜底返回 |
 | 886 | 请求队列已满，快速失败 |
-| 888 | 接口超时（`Timeout` 内未返回） |
+| 888 | 接口超时（`Timeout` 内未返回；父请求 ctx 取消也按此码返回） |
 
 ## 7. 目录结构
 
@@ -210,6 +223,6 @@ examples/          可运行示例（basic / queue / chan / metadata）
 
 - proto 模式仅支持入参反序列化，响应仍按 JSON 序列化返回；
 - 已支持按 handler 分组的独立队列（`RouteOption.Groups`：每组独立 `QueueSize`/`WorkerNum`，隔离限流——一个慢组打满自己的队列不会占用全局队列与其他组 worker；未配置的组仍走全局队列）；优先级队列尚未实现；
-- `Timeout` 触发后业务方法仍会执行完毕（结果被丢弃），不支持真正取消；
+- 超时协作式取消已支持：业务方法声明 `context.Context` 首参时，`Timeout` 触发（或 HTTP 客户端断开）会取消注入的 ctx，方法可据此提前退出；未声明 ctx 的旧方法仍无法被强制中断（会执行完毕，结果丢弃）；WebSocket 入口只受 `Timeout` 约束，不随连接断开取消；
 - 优雅停机已支持：`StartOption.ShutdownTimeout`（默认 5s）+ SIGINT/SIGTERM 或 `StartOption.Stop` 关闭 → `http.Server.Shutdown` 停止接收新请求并等待在途 HTTP 请求完成（WebSocket 长连接不在 Shutdown 等待范围内）；其他 `ListenAndServe` 错误仍 `log.Fatal`；
 - WS 鉴权依赖业务侧 `HandlerPre`，框架不维护连接级登录态。

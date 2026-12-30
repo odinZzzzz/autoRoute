@@ -18,8 +18,8 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 
 - 注册一个 `struct` 即自动暴露一组 HTTP / WebSocket 接口，无需逐个手写路由
 - URL 即接口地址：`/{handlerGroup}/{methodName}`
-- 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON、multipart 自动合并
-- 内置统一请求队列、超时保护、预处理拦截（`HandlerPre`）与统一错误码
+- 参数自动适配：`map` / 结构体 / 结构体指针，query、form、JSON、multipart 自动合并；业务方法可选声明 `context.Context` 首参
+- 内置统一请求队列、超时保护（支持协作式取消）、预处理拦截（`HandlerPre`）与统一错误码
 - 内置优雅停机：SIGINT/SIGTERM（或 `StartOption.Stop` 关闭）触发 `http.Server.Shutdown`，停止接收新请求并等待在途 HTTP 请求完成（`ShutdownTimeout` 可配，默认 5s）
 
 ## 快速开始
@@ -55,6 +55,23 @@ func (c gameHandler) Login(msg *loginDefine) interface{} {
 
 type loginDefine struct {
 	A string
+}
+```
+
+### 超时取消、预处理与统一错误码
+
+业务方法可在业务入参前声明 `context.Context`（也可只声明 ctx）。框架注入的 ctx 带 `RouteOption.Timeout` deadline：超时触发 `ctx.Done()`，HTTP 客户端断开也会取消请求的 ctx；方法里把 ctx 继续传给下游即可协作式退出，避免排队协程被慢任务长期占用。未声明 ctx 的旧方法保持原行为（超时后仍会被执行完，结果丢弃）。
+
+```go
+import "context"
+
+func (c gameHandler) Slow(ctx context.Context, msg *loginDefine) interface{} {
+	select {
+	case <-ctx.Done():
+		return map[string]any{"code": 888, "msg": ctx.Err().Error()}
+	case <-doWork(ctx):
+		return c.Suc(map[string]any{"uid": 10000001})
+	}
 }
 ```
 
@@ -101,7 +118,7 @@ autoRoute/
 type RouteOption struct {
 	Debug     bool          // Debug 详细日志（默认 false）
 	UseProto  bool          // 接口接参使用 protoBuf
-	Timeout   time.Duration // 接口超时（默认 8s）
+	Timeout   time.Duration // 接口排队+执行超时（默认 8s；到时取消注入的 ctx）
 	QueueSize int           // 请求队列容量（默认 10）
 	WorkerNum int           // 队列消费协程数（默认 CPU 核数）
 	// 按 handler 分组的独立队列（可选）：每组独立 QueueSize/WorkerNum，隔离限流；

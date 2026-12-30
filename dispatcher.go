@@ -32,7 +32,7 @@ func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 	method, ok := AutoHandlerMap[r.HandlerName][r.MethodName]
 	handlerMapMu.RUnlock()
 	if ok {
-		if res, ok := method.Func(r.Param); ok {
+		if res, ok := method.FuncContext(r.Ctx, r.Param); ok {
 			return res
 		}
 		return nil
@@ -114,6 +114,15 @@ func deliver(req *tool.ReqData, result interface{}) {
 // invoke 核心调度入口: 预处理 -> 参数构造 -> 入队 -> 等待结果
 // 返回 (业务结果, 错误码); 错误码为 codeOK 时 result 即为业务返回值
 func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any, raw []byte, useProto bool) (interface{}, int) {
+	return a.invokeContext(context.Background(), handlerName, methodName, merged, raw, useProto)
+}
+
+// invokeContext 与 invoke 相同，但把 parent 作为业务 context 的父 context：
+// HTTP 入口传请求 context（客户端断开即取消），测试/WS 传 Background。
+func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodName string, merged map[string]any, raw []byte, useProto bool) (interface{}, int) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	handlerMapMu.RLock()
 	method, ok := AutoHandlerMap[handlerName][methodName]
 	handlerMapMu.RUnlock()
@@ -154,20 +163,23 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 		args = []reflect.Value{arg}
 	}
 
+	// 超时窗口覆盖排队 + 执行；超时（或父 context 取消）时 cancel，使声明了
+	// context.Context 首参的业务方法收到 ctx.Done() 并有机会提前退出。
+	ctx, cancel := context.WithTimeout(parent, RouteOpt.Timeout)
+	defer cancel()
 	req := &tool.ReqData{
 		Open:        true,
 		HandlerName: handlerName,
 		MethodName:  methodName,
 		Param:       args,
 		ResultChan:  make(chan interface{}, 1),
+		Ctx:         ctx,
 	}
 	if busy := a.QueueMid(req); busy != nil {
 		return busy, codeBusy
 	}
 
 	// 等待队列消费协程回写结果, 超时返回 code=888
-	ctx, cancel := context.WithTimeout(context.Background(), RouteOpt.Timeout)
-	defer cancel()
 	select {
 	case res := <-req.ResultChan:
 		return res, codeOK

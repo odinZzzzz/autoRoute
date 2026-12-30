@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"reflect"
 	"sync"
 )
@@ -12,6 +13,9 @@ type ReqData struct {
 	Param       []reflect.Value
 	ResultChan  chan interface{}
 	ProtoData   reflect.Value
+	// Ctx 由调度层注入：业务方法声明 context.Context 首参时传给方法。
+	// 直接构造 ReqData 调用 FncCall 时可为 nil，框架回落 context.Background()。
+	Ctx context.Context
 }
 
 // Queue 队列结构体

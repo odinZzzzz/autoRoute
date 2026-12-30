@@ -1,6 +1,7 @@
 package autoRoute
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"sync"
@@ -31,6 +32,7 @@ type handlerData struct {
 	InType  reflect.Type  // 业务方法第一个入参类型(用于参数适配)
 	Handler interface{}   // 持有该方法的 handler 实例
 	bound   reflect.Value // 注册时绑定接收者，调用时无需再按名称查找
+	HasCtx  bool          // 方法第一个入参（接收者之后）是否为 context.Context
 }
 
 // Func 反射调用业务方法,返回第一个返回值
@@ -40,6 +42,20 @@ func (h *handlerData) Func(args []reflect.Value) (interface{}, bool) {
 		return nil, false
 	}
 	return results[0].Interface(), true
+}
+
+// FuncContext 按需在业务入参前注入 context；没有声明 ctx 的旧方法行为不变。
+func (h *handlerData) FuncContext(ctx context.Context, args []reflect.Value) (interface{}, bool) {
+	if !h.HasCtx {
+		return h.Func(args)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callArgs := make([]reflect.Value, 0, len(args)+1)
+	callArgs = append(callArgs, reflect.ValueOf(ctx))
+	callArgs = append(callArgs, args...)
+	return h.Func(callArgs)
 }
 
 // Register 注册 handler 组, 组名即 URL 第一段, 方法名即第二段
@@ -66,22 +82,39 @@ func (a *AutoRoute) registerHandler(group string, handler interface{}) map[strin
 			continue
 		}
 		mType := method.Type
-		if method.Name == "HandlerPre" && !validPreSignature(mType) {
-			LogWarn(fmt.Sprintf("跳过 %s.HandlerPre: 签名须为 func(map[string]interface{}) (bool|*bool)", group))
-			continue
-		}
-		if mType.NumIn() > 2 {
-			LogWarn(fmt.Sprintf("跳过 %s.%s: 业务方法最多支持一个入参", group, method.Name))
-			continue
-		}
 		hData := handlerData{
 			Name:    method.Name,
 			Handler: handler,
 			bound:   val.Method(i),
 		}
-		if mType.NumIn() == 2 {
-			inType := mType.In(1)
-			if method.Name != "HandlerPre" && !validMethodSignature(group, method.Name, inType) {
+		if method.Name == "HandlerPre" {
+			if !validPreSignature(mType) {
+				LogWarn(fmt.Sprintf("跳过 %s.HandlerPre: 签名须为 func(map[string]interface{}) (bool|*bool)", group))
+				continue
+			}
+			hData.InType = mType.In(1)
+			result[method.Name] = hData
+			LogDebug(fmt.Sprintf("注册 %s 接口 AutoHandler 成功", method.Name))
+			continue
+		}
+		// 业务方法：可选 context.Context 首参（不计入业务入参），之后最多一个业务入参。
+		if mType.NumIn() > 3 {
+			LogWarn(fmt.Sprintf("跳过 %s.%s: 业务方法最多支持一个入参（context.Context 不计）", group, method.Name))
+			continue
+		}
+		argIndex := 1
+		if mType.NumIn() >= 2 && mType.In(1) == contextType {
+			hData.HasCtx = true
+			argIndex = 2
+		}
+		if mType.NumIn() > argIndex {
+			// 三个入参且第一个不是 context.Context：两个业务入参不支持。
+			if !hData.HasCtx && mType.NumIn() == 3 {
+				LogWarn(fmt.Sprintf("跳过 %s.%s: 三参方法须为 func(context.Context, 业务入参)", group, method.Name))
+				continue
+			}
+			inType := mType.In(argIndex)
+			if !validMethodSignature(group, method.Name, inType) {
 				continue
 			}
 			hData.InType = inType
@@ -98,6 +131,9 @@ func (a *AutoRoute) registerHandler(group string, handler interface{}) map[strin
 	handlerMapMu.Unlock()
 	return result
 }
+
+// contextType context.Context 接口的反射类型
+var contextType = reflect.TypeOf((*context.Context)(nil)).Elem()
 
 // isHelperMethod 判断方法是否定义在框架自带的 AutoHandler 上
 func isHelperMethod(name string) bool {
