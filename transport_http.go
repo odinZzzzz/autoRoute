@@ -25,7 +25,7 @@ func (a *AutoRoute) RouteMid(c *gin.Context) {
 	}
 	merged := mergePara(c, !RouteOpt.UseProto)
 
-	res, _ := a.invoke(handlerName, methodName, merged, raw, RouteOpt.UseProto)
+	res, _ := a.invokeContext(c.Request.Context(), handlerName, methodName, merged, raw, RouteOpt.UseProto)
 
 	logRequest(handlerName, methodName, start)
 	SendMsg(res, c)

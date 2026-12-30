@@ -50,23 +50,22 @@ func (slowHandler) Fast(msg map[string]interface{}) interface{} {
 // bootQueue 重置全局队列环境,每个测试独立调用
 func bootQueue(t *testing.T, timeout time.Duration, queueSize, workerNum int) {
 	t.Helper()
-	previousOpt, previousQueue, previousApp := RouteOpt, reqChannel, App
+	prevOpt, prevQueue, prevApp, prevGroups := RouteOpt, reqChannel, App, groupChannels
 	RouteOpt = RouteOption{Timeout: timeout, QueueSize: queueSize, WorkerNum: workerNum}
-	reqChannel = make(chan *tool.ReqData, queueSize)
-	App = &AutoRoute{}
-	queue, app := reqChannel, App
-	var workers sync.WaitGroup
+	queue, app := make(chan *tool.ReqData, queueSize), &AutoRoute{}
+	reqChannel, App, groupChannels = queue, app, nil
+	var wg sync.WaitGroup
+	wg.Add(workerNum)
 	for i := 0; i < workerNum; i++ {
-		workers.Add(1)
 		go func() {
-			defer workers.Done()
-			queueWorker(app)
+			defer wg.Done()
+			queueWorker(app, queue)
 		}()
 	}
 	t.Cleanup(func() {
 		close(queue)
-		workers.Wait()
-		RouteOpt, reqChannel, App = previousOpt, previousQueue, previousApp
+		wg.Wait()
+		RouteOpt, reqChannel, App, groupChannels = prevOpt, prevQueue, prevApp, prevGroups
 	})
 }
 
@@ -208,15 +207,12 @@ func TestWSRequestBase64Payload(t *testing.T) {
 	if err := json.Unmarshal(wire, &req); err != nil {
 		t.Fatalf("decode documented WebSocket request: %v", err)
 	}
-	if req.Handle != "demo/Test" || req.ReqId != 1 {
+	if req.Handle != "demo/Test" || req.ReqId == nil || *req.ReqId != 1 {
 		t.Fatalf("handle/request ID mismatch: %#v", req)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(req.Data, &payload); err != nil || payload["a"] != "hello" {
+	payload, _, err := decodeWSData(req.Data, false)
+	if err != nil || payload["a"] != "hello" {
 		t.Fatalf("Base64 data must decode to JSON parameters: %v, %v", payload, err)
-	}
-	if err := json.Unmarshal([]byte(`{"handle":"demo/Test","req_id":1,"data":{"a":"hello"}}`), &wsParam{}); err == nil {
-		t.Fatal("JSON object must not be accepted as the []byte wire field")
 	}
 }
 

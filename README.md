@@ -17,13 +17,14 @@
 
 AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的 Go 自动路由库：通过反射将注册的 handler 方法映射为 HTTP / WebSocket 接口，共用参数适配、请求队列、预处理和结果等待逻辑。适合需要减少重复路由代码的小型 API、内部工具和服务端原型。
 
-**English summary:** AutoRoute is a Go/Gin library for reflection-based automatic routing. Register a handler group once to expose supported methods through HTTP and WebSocket, with parameter binding, a shared bounded request queue, a pre-handler hook, and a result-wait timeout. It is intended for lightweight API development and prototypes, not a durable job queue or an authentication framework.
+**English summary:** AutoRoute is a Go/Gin library for reflection-based automatic routing. Register a handler group once to expose supported methods through HTTP and WebSocket, with parameter binding, bounded queues, a pre-handler hook, and cooperative cancellation. It is intended for lightweight API development and prototypes, not a durable job queue or an authentication framework.
 
 - **自动路由（Automatic routing）：**注册 `struct` 或结构体指针，以 `/{handlerGroup}/{methodName}` 访问符合签名要求的导出方法。
 - **参数适配（Parameter binding）：**支持无入参、`map`、结构体和结构体指针；HTTP query、form、JSON、multipart 文本参数自动合并。
-- **双协议（HTTP & WebSocket）：**HTTP 路由与 `/ws` 消息共享同一调度器；WebSocket 使用 Base64 编码的 `data` 字段。
-- **请求调度（Bounded queue）：**队列满返回业务码 `886`；请求入队后等待超时返回 `888`，并不取消业务方法。
+- **双协议（HTTP & WebSocket）：**HTTP 路由与 `/ws` 消息共享同一调度器；WebSocket 支持 JSON 对象与旧版 Base64 载荷。
+- **请求调度（Bounded queue）：**队列满返回 `886`，超时返回 `888`；支持独立分组队列和 `context.Context` 协作式取消。
 - **预处理（HandlerPre）：**可注册预处理检查，返回 false 时拒绝请求；仍需业务方自行实现实际鉴权。
+- **优雅停机（Shutdown）：**SIGINT/SIGTERM 或关闭 `StartOption.Stop` 会触发 `http.Server.Shutdown`（`ShutdownTimeout` 默认 5s）。`StartServer` 返回不保证排空完成，见设计文档 §8.1。
 
 ## 快速开始
 
@@ -88,11 +89,30 @@ type loginDefine struct {
 | 问题 / Question | 说明 / Answer |
 | --- | --- |
 | 如何减少 Gin 重复路由注册？ / How can I reduce repetitive Gin routing code? | 一次注册 handler 组，HTTP 和 WebSocket 共用已注册的方法；只暴露预期的导出方法。 / Register once and share supported methods across both transports; expose only intended methods. |
-| 能否用同一服务处理 HTTP 和 WebSocket？ / Can I reuse HTTP and WS handlers? | HTTP 按路径调度，WebSocket 按 `handle` 调度，二者共享全局有界队列。 / Yes: both use one bounded queue. |
-| 队列满与超时有什么区别？ / Queue full vs timeout? | `886`：未入队；`888`：等待结果超时，业务仍可能执行。 / Not admitted vs. admitted but no result before the deadline; execution may still occur. |
-| 能否替代持久任务队列或鉴权框架？ / Durable job queue or auth? | 不能。队列在进程内，超时不取消 handler；鉴权和幂等需另行设计。 / No: in-process queue, no timeout cancellation, and application-owned authentication and idempotency. |
+| 能否用同一服务处理 HTTP 和 WebSocket？ / Can I reuse HTTP and WS handlers? | HTTP 按路径调度，WebSocket 按 `handle` 调度，同组使用相同队列。 / Yes: both use the same queue for each group. |
+| 队列满与超时有什么区别？ / Queue full vs timeout? | `886`：未入队；`888`：超时或已取消，进行中的操作仍可能完成。 / Not admitted vs. canceled or timed out; running operations may still finish. |
+| 能否替代持久任务队列或鉴权框架？ / Durable job queue or auth? | 不能。队列在进程内，鉴权和幂等需另行设计。 / No: in-process queues and application-owned authentication and idempotency. |
 
 For side-effecting operations, treat a timeout after admission as an unknown execution outcome rather than proof of failure. Use application-level reconciliation or idempotency where appropriate; AutoRoute does not implement those safeguards for you.
+
+### 排队超时与协作式取消
+
+`RouteOption.Timeout` 覆盖排队和执行。入队前已取消的请求不占队列；排队期间取消或超时的请求仍占一个位置，直到 worker 取出并跳过，不调用业务方法。全局队列和分组队列规则相同。
+
+业务方法开始执行后，框架不能强制中断。可在业务入参前声明 `context.Context`（也可只声明 ctx），将它传给下游操作。超时或 HTTP 客户端断开时，`ctx.Done()` 关闭。**收到 `888` 不代表已执行的写操作已回滚**，重试前仍需考虑幂等性。
+
+```go
+import "context"
+
+func (c gameHandler) Slow(ctx context.Context, msg *loginDefine) interface{} {
+	select {
+	case <-ctx.Done():
+		return map[string]any{"code": 888, "msg": ctx.Err().Error()}
+	case <-doWork(ctx):
+		return c.Suc(map[string]any{"uid": 10000001})
+	}
+}
+```
 
 ## 目录结构
 
@@ -121,7 +141,7 @@ autoRoute/
 | `StartServer(StartOption)` | 启动 HTTP/WS 服务，阻塞运行 |
 | `(*AutoRoute).Register(group, handler)` | 注册 handler 组，自动暴露其导出方法 |
 | `(*AutoRoute).FncCall(*tool.ReqData)` | 按 ReqData 直接执行业务方法 |
-| `(*AutoRoute).QueueMid(*tool.ReqData)` | 投递请求到全局队列（满则返回 886） |
+| `(*AutoRoute).QueueMid(*tool.ReqData)` | 投递到全局或分组队列（已取消返回 888，队列满返回 886） |
 | `(*AutoHandler).Suc(data)` | 包装成功响应 `{code:200, data}` |
 | `FormatParam(map, struct)` | 手动把 map 映射到结构体 |
 
@@ -131,9 +151,17 @@ autoRoute/
 type RouteOption struct {
 	Debug     bool          // Debug 详细日志（默认 false）
 	UseProto  bool          // 接口接参使用 protoBuf
-	Timeout   time.Duration // 接口超时（默认 8s）
+	Timeout   time.Duration // 接口排队+执行超时（默认 8s；到时取消注入的 ctx）
 	QueueSize int           // 请求队列容量（默认 10）
 	WorkerNum int           // 队列消费协程数（默认 CPU 核数）
+	// 按 handler 分组的独立队列（可选）：每组独立 QueueSize/WorkerNum，隔离限流；
+	// 慢组打满自己的队列不影响全局队列与其他组
+	Groups map[string]QueueOption
+}
+
+type QueueOption struct {
+	QueueSize int // 该组队列容量；<=0 用全局 QueueSize
+	WorkerNum int // 该组消费协程数；<=0 用全局 WorkerNum
 }
 ```
 
@@ -149,7 +177,7 @@ type RouteOption struct {
 | 404 | 接口不存在 |
 | 500 | 业务方法 panic |
 | 886 | 队列繁忙，请稍后重试 |
-| 888 | 等待结果超时（不代表业务未执行；有副作用的操作勿盲目重试） |
+| 888 | 排队或执行超时，或请求上下文已取消 |
 
 ## WebSocket
 
@@ -159,7 +187,7 @@ type RouteOption struct {
 { "handle": "demo/Test", "req_id": 1, "data": "eyJhIjoiaGVsbG8ifQ==" }
 ```
 
-`data` 由 Go 的 `[]byte` 序列化为 Base64；以上为 `{"a":"hello"}` 的 UTF-8 字节编码。响应会原样带回非零 `req_id` 用于关联请求，消息格式见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
+以上是 `examples/basic` 的旧版 Base64 写法，等价于直接传 `"data":{"a":"hello"}`。响应原样带回 `req_id`（包括 `0`）。开启 `UseProto` 时传入 Protobuf 字节的 Base64 字符串。详见[设计文档](docs/DESIGN.md#33-websocket-链路-routewsmid)。
 
 ## 示例
 
@@ -174,6 +202,9 @@ type RouteOption struct {
 go build ./...
 go vet ./...
 go test ./...
+go test -race ./...
+go test -cover ./...   # 2026-12-28 实测 95.2%
+go test -run '^$' -bench BenchmarkFncCall -benchmem .
 ```
 
 ## 文档

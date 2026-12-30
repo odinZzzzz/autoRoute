@@ -1,9 +1,14 @@
 package autoRoute
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,6 +33,12 @@ type StartOption struct {
 
 	InitHandler func(route *AutoRoute)
 	Option      RouteOption
+	// ShutdownTimeout 优雅停机的等待上限（<=0 用默认 5s）：停止接收新连接后等
+	// 在途 HTTP 请求完成；超时则放弃剩余请求（Shutdown 返回 context deadline）。
+	ShutdownTimeout time.Duration
+	// Stop 可选的停机触发器：关闭该 channel 等价于收到 SIGINT/SIGTERM（测试/嵌入式
+	// 调用方可自行控制时机）。nil = 只监听系统信号。
+	Stop <-chan struct{}
 }
 
 // StartServer 启动 HTTP/WebSocket 服务, 阻塞运行直到服务异常退出
@@ -60,16 +71,38 @@ func StartServer(option StartOption) *AutoRoute {
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 15 * time.Second,
 	}
-	go startQueueWatch(aRoute)
+	// 同步注册队列消费协程（startQueueWatch 只起 goroutine 后立即返回）：
+	// 保证在监听开始前 worker 已就绪，也避免异步读全局 reqChannel/RouteOpt 的竞态。
+	startQueueWatch(aRoute)
 
 	LogDebug(fmt.Sprintf("autoRouteServer%s 启动成功", addr))
 	LogDebug(asciiBanner)
+
+	shutdownTimeout := option.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 5 * time.Second
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	var g errgroup.Group
 	g.Go(func() error {
 		return server.ListenAndServe()
 	})
-	if err := g.Wait(); err != nil {
+	// 优雅停机：SIGINT/SIGTERM 或 option.Stop 关闭 → 停止接收新请求并在
+	// shutdownTimeout 内等待在途 HTTP 请求结束。
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-option.Stop:
+		}
+		sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := server.Shutdown(sctx); err != nil {
+			LogErr(fmt.Errorf("autoRoute 优雅停机失败: %w", err))
+		}
+	}()
+	if err := g.Wait(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 	return aRoute

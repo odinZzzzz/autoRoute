@@ -12,13 +12,27 @@ import (
 // reqChannel 全局有界请求队列
 var reqChannel chan *tool.ReqData
 
+// groupChannels 按 handler 分组的独立队列（仅 RouteOpt.Groups 中配置的组会有）。
+// startQueueWatch 在开始监听前写入；之后只读。
+var groupChannels map[string]chan *tool.ReqData
+
+// queueFor 返回该 handler 应使用的队列：配置了独立分组队列就用它，否则回落全局队列。
+func queueFor(handlerName string) chan *tool.ReqData {
+	if groupChannels != nil {
+		if q, ok := groupChannels[handlerName]; ok {
+			return q
+		}
+	}
+	return reqChannel
+}
+
 // FncCall 根据 ReqData 执行注册的业务方法, 供队列消费协程调用
 func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 	handlerMapMu.RLock()
 	method, ok := AutoHandlerMap[r.HandlerName][r.MethodName]
 	handlerMapMu.RUnlock()
 	if ok {
-		if res, ok := method.Func(r.Param); ok {
+		if res, ok := method.FuncContext(r.Ctx, r.Param); ok {
 			return res
 		}
 		return nil
@@ -26,30 +40,62 @@ func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 	return errResp(codeNotFound, "接口不存在")
 }
 
-// QueueMid 将请求投递到全局队列, 队列满时返回 code=886
+// QueueMid 非阻塞投递；已取消返回 888，队列满返回 886，成功返回 nil。
 func (a *AutoRoute) QueueMid(req *tool.ReqData) interface{} {
-	if reqChannel == nil {
-		return errResp(codeInternal, "服务未启动")
+	resp, _ := enqueue(req)
+	return resp
+}
+
+func enqueue(req *tool.ReqData) (interface{}, int) {
+	// 不能只把 Done 和发送放进同一个 select：两者同时就绪时仍可能入队。
+	if req.Ctx != nil && req.Ctx.Err() != nil {
+		return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
+	}
+	q := queueFor(req.HandlerName)
+	if q == nil {
+		return errResp(codeInternal, "服务未启动"), codeInternal
 	}
 	select {
-	case reqChannel <- req:
-		return nil
+	case q <- req:
+		return nil, codeOK
 	default:
-		return errResp(codeBusy, "接口队列繁忙,稍后重试")
+		return errResp(codeBusy, "接口队列繁忙,稍后重试"), codeBusy
 	}
 }
 
 // startQueueWatch 启动一组消费协程
 func startQueueWatch(app *AutoRoute) {
 	for i := 0; i < RouteOpt.WorkerNum; i++ {
-		go queueWorker(app)
+		go queueWorker(app, reqChannel)
 	}
 	LogDebug(fmt.Sprintf("队列消费协程启动成功, 数量 %d", RouteOpt.WorkerNum))
+
+	// 按 handler 分组的独立队列（隔离限流）：每组自己的容量与消费协程数
+	if len(RouteOpt.Groups) == 0 {
+		return
+	}
+	groupChannels = make(map[string]chan *tool.ReqData, len(RouteOpt.Groups))
+	for group, opt := range RouteOpt.Groups {
+		size := opt.QueueSize
+		if size <= 0 {
+			size = RouteOpt.QueueSize
+		}
+		workers := opt.WorkerNum
+		if workers <= 0 {
+			workers = RouteOpt.WorkerNum
+		}
+		ch := make(chan *tool.ReqData, size)
+		groupChannels[group] = ch
+		for i := 0; i < workers; i++ {
+			go queueWorker(app, ch)
+		}
+		LogDebug(fmt.Sprintf("队列消费协程启动成功, 分组 %s 数量 %d", group, workers))
+	}
 }
 
 // queueWorker 单个消费协程: 执行业务方法并把结果回写到请求方
-func queueWorker(app *AutoRoute) {
-	for req := range reqChannel {
+func queueWorker(app *AutoRoute, queue <-chan *tool.ReqData) {
+	for req := range queue {
 		func() {
 			defer func() {
 				if err := recover(); err != nil {
@@ -57,6 +103,11 @@ func queueWorker(app *AutoRoute) {
 					deliver(req, errResp(codeInternal, "接口内部错误"))
 				}
 			}()
+			// 排队期间调用方可能已经离开。旧签名不能感知取消，也必须跳过。
+			if req.Ctx != nil && req.Ctx.Err() != nil {
+				deliver(req, errResp(codeTimeout, "接口繁忙,请重试"))
+				return
+			}
 			deliver(req, app.FncCall(req))
 		}()
 	}
@@ -77,6 +128,15 @@ func deliver(req *tool.ReqData, result interface{}) {
 // invoke 核心调度入口: 预处理 -> 参数构造 -> 入队 -> 等待结果
 // 返回 (业务结果, 错误码); 错误码为 codeOK 时 result 即为业务返回值
 func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any, raw []byte, useProto bool) (interface{}, int) {
+	return a.invokeContext(context.Background(), handlerName, methodName, merged, raw, useProto)
+}
+
+// invokeContext 与 invoke 相同，但把 parent 作为业务 context 的父 context：
+// HTTP 入口传请求 context（客户端断开即取消），测试/WS 传 Background。
+func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodName string, merged map[string]any, raw []byte, useProto bool) (interface{}, int) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	handlerMapMu.RLock()
 	method, ok := AutoHandlerMap[handlerName][methodName]
 	handlerMapMu.RUnlock()
@@ -92,7 +152,10 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 
 	// 构造业务入参
 	var args []reflect.Value
-	if useProto {
+	if method.InType == nil {
+		// 无入参接口在两种模式下都无需解码。
+		args = nil
+	} else if useProto {
 		if method.Define == nil {
 			return errResp(codeParam, "接口未定义 proto 结构体"), codeParam
 		}
@@ -106,9 +169,6 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 			return errResp(codeParam, "序列化参数错误"), codeParam
 		}
 		args = []reflect.Value{newData}
-	} else if method.InType == nil {
-		// 支持无入参接口
-		args = []reflect.Value{}
 	} else {
 		arg, ok := buildArg(method.InType, merged)
 		if !ok {
@@ -117,27 +177,32 @@ func (a *AutoRoute) invoke(handlerName, methodName string, merged map[string]any
 		args = []reflect.Value{arg}
 	}
 
+	// 超时窗口覆盖排队 + 执行；超时（或父 context 取消）时 cancel，使声明了
+	// context.Context 首参的业务方法收到 ctx.Done() 并有机会提前退出。
+	ctx, cancel := context.WithTimeout(parent, RouteOpt.Timeout)
+	defer cancel()
 	req := &tool.ReqData{
 		Open:        true,
 		HandlerName: handlerName,
 		MethodName:  methodName,
 		Param:       args,
 		ResultChan:  make(chan interface{}, 1),
+		Ctx:         ctx,
 	}
-	if busy := a.QueueMid(req); busy != nil {
-		return busy, codeBusy
+	if resp, code := enqueue(req); code != codeOK {
+		return resp, code
 	}
 
-	// 等待队列消费协程回写结果, 超时返回 code=888
-	ctx, cancel := context.WithTimeout(context.Background(), RouteOpt.Timeout)
-	defer cancel()
+	// 业务方法可能在收到取消后立即返回，此时两个分支都就绪，取消优先。
 	select {
 	case res := <-req.ResultChan:
-		return res, codeOK
+		if ctx.Err() == nil {
+			return res, codeOK
+		}
 	case <-ctx.Done():
-		LogDebug(fmt.Sprintf("接口 %s/%s 超时, 返回繁忙提示", handlerName, methodName))
-		return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
 	}
+	LogDebug(fmt.Sprintf("接口 %s/%s 超时或取消, 返回繁忙提示", handlerName, methodName))
+	return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
 }
 
 // RunHandlerPre 预处理函数 true 则通过, false 则拦截接口
