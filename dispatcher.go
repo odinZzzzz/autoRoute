@@ -40,17 +40,26 @@ func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
 	return errResp(codeNotFound, "接口不存在")
 }
 
-// QueueMid 将请求投递到全局队列, 队列满时返回 code=886
+// QueueMid 非阻塞投递；已取消返回 888，队列满返回 886，成功返回 nil。
 func (a *AutoRoute) QueueMid(req *tool.ReqData) interface{} {
+	resp, _ := enqueue(req)
+	return resp
+}
+
+func enqueue(req *tool.ReqData) (interface{}, int) {
+	// 不能只把 Done 和发送放进同一个 select：两者同时就绪时仍可能入队。
+	if req.Ctx != nil && req.Ctx.Err() != nil {
+		return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
+	}
 	q := queueFor(req.HandlerName)
 	if q == nil {
-		return errResp(codeInternal, "服务未启动")
+		return errResp(codeInternal, "服务未启动"), codeInternal
 	}
 	select {
 	case q <- req:
-		return nil
+		return nil, codeOK
 	default:
-		return errResp(codeBusy, "接口队列繁忙,稍后重试")
+		return errResp(codeBusy, "接口队列繁忙,稍后重试"), codeBusy
 	}
 }
 
@@ -94,6 +103,11 @@ func queueWorker(app *AutoRoute, queue <-chan *tool.ReqData) {
 					deliver(req, errResp(codeInternal, "接口内部错误"))
 				}
 			}()
+			// 排队期间调用方可能已经离开。旧签名不能感知取消，也必须跳过。
+			if req.Ctx != nil && req.Ctx.Err() != nil {
+				deliver(req, errResp(codeTimeout, "接口繁忙,请重试"))
+				return
+			}
 			deliver(req, app.FncCall(req))
 		}()
 	}
@@ -175,18 +189,20 @@ func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodNam
 		ResultChan:  make(chan interface{}, 1),
 		Ctx:         ctx,
 	}
-	if busy := a.QueueMid(req); busy != nil {
-		return busy, codeBusy
+	if resp, code := enqueue(req); code != codeOK {
+		return resp, code
 	}
 
-	// 等待队列消费协程回写结果, 超时返回 code=888
+	// 业务方法可能在收到取消后立即返回，此时两个分支都就绪，取消优先。
 	select {
 	case res := <-req.ResultChan:
-		return res, codeOK
+		if ctx.Err() == nil {
+			return res, codeOK
+		}
 	case <-ctx.Done():
-		LogDebug(fmt.Sprintf("接口 %s/%s 超时, 返回繁忙提示", handlerName, methodName))
-		return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
 	}
+	LogDebug(fmt.Sprintf("接口 %s/%s 超时或取消, 返回繁忙提示", handlerName, methodName))
+	return errResp(codeTimeout, "接口繁忙,请重试"), codeTimeout
 }
 
 // RunHandlerPre 预处理函数 true 则通过, false 则拦截接口

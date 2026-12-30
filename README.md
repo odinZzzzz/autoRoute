@@ -58,9 +58,11 @@ type loginDefine struct {
 }
 ```
 
-### 超时取消、预处理与统一错误码
+### 排队超时与协作式取消
 
-业务方法可在业务入参前声明 `context.Context`（也可只声明 ctx）。框架注入的 ctx 带 `RouteOption.Timeout` deadline：超时触发 `ctx.Done()`，HTTP 客户端断开也会取消请求的 ctx；方法里把 ctx 继续传给下游即可协作式退出，避免排队协程被慢任务长期占用。未声明 ctx 的旧方法保持原行为（超时后仍会被执行完，结果丢弃）。
+`RouteOption.Timeout` 覆盖排队和执行。入队前已取消的请求不占队列；排队期间取消或超时的请求仍占一个位置，直到 worker 取出并跳过，不调用业务方法。全局队列和分组队列规则相同。
+
+业务方法开始执行后，框架不能强制中断。可在业务入参前声明 `context.Context`（也可只声明 ctx），将它传给下游操作。超时或 HTTP 客户端断开时，`ctx.Done()` 关闭。**收到 `888` 不代表已执行的写操作已回滚**，重试前仍需考虑幂等性。
 
 ```go
 import "context"
@@ -108,7 +110,7 @@ autoRoute/
 | `StartServer(StartOption)` | 启动 HTTP/WS 服务，阻塞运行 |
 | `(*AutoRoute).Register(group, handler)` | 注册 handler 组，自动暴露其导出方法 |
 | `(*AutoRoute).FncCall(*tool.ReqData)` | 按 ReqData 直接执行业务方法 |
-| `(*AutoRoute).QueueMid(*tool.ReqData)` | 投递请求到全局队列（满则返回 886） |
+| `(*AutoRoute).QueueMid(*tool.ReqData)` | 投递到全局或分组队列（已取消返回 888，队列满返回 886） |
 | `(*AutoHandler).Suc(data)` | 包装成功响应 `{code:200, data}` |
 | `FormatParam(map, struct)` | 手动把 map 映射到结构体 |
 
@@ -142,7 +144,7 @@ type QueueOption struct {
 | 404 | 接口不存在 |
 | 500 | 业务方法 panic |
 | 886 | 队列繁忙，请稍后重试 |
-| 888 | 接口超时 |
+| 888 | 排队或执行超时，或请求上下文已取消 |
 
 ## WebSocket
 

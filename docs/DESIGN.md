@@ -93,7 +93,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的自动路�
 不支持的入参类型返回 `401 参数格式错误`。方法可以没有返回值，此时框架回写 `nil`。
 参数合并支持 query、form-urlencoded、multipart/form-data 文本字段与 JSON body，query 优先级最高。
 
-业务方法可在业务入参前声明 `context.Context`（也可只有 ctx：`func(ctx context.Context) interface{}`）。该 ctx 不占业务入参名额，由调度层注入并带 `RouteOption.Timeout` deadline。超时触发 `ctx.Done()`；HTTP 入口把 `c.Request.Context()` 作为父 ctx（客户端断开即取消）；WebSocket 入口以 `context.Background()` 为父（只受 `Timeout` 约束）。业务方法应把 ctx 继续传给下游 IO/查询以真正提前退出；未声明 ctx 的旧方法无法被强制中断，仍会执行完毕（结果丢弃），worker 不会因此退出。
+业务方法可在业务入参前声明 `context.Context`（也可只有 ctx：`func(ctx context.Context) interface{}`）。该 ctx 不占业务入参名额，由调度层注入并带 `RouteOption.Timeout` deadline。超时触发 `ctx.Done()`；HTTP 入口把 `c.Request.Context()` 作为父 ctx（客户端断开即取消）；WebSocket 入口以 `context.Background()` 为父（只受 `Timeout` 约束）。业务方法应把 ctx 继续传给下游 IO/查询以提前退出。已经开始执行的旧方法无法被强制中断；尚在队列中的请求按 §5.2 处理。
 
 ## 4. 注册与反射规则
 
@@ -151,13 +151,12 @@ func (c gameHandler) Wait(ctx context.Context, msg *game.LoginDefine) interface{
 ### 5.2 关键实现
 
 ```go
-// 投递：非阻塞，队列满返回 code=886
-select {
-case reqChannel <- req:
-    return nil
-default:
-    return busy // code=886
-}
+// 调度：参数绑定后、入队前创建 ctx，排队与执行共享同一个期限。
+ctx, cancel := context.WithTimeout(parent, RouteOpt.Timeout)
+defer cancel()
+req.Ctx = ctx
+// 入队前检查 ctx；已取消返回 888，队列满返回 886。
+// worker 出队时再检查一次：已取消则跳过，不调用 FncCall。
 
 // 消费：结果回写永不阻塞
 func deliver(req *tool.ReqData, result interface{}) {
@@ -168,16 +167,15 @@ func deliver(req *tool.ReqData, result interface{}) {
 }
 
 // 调用方：select 等待结果或超时
-ctx, cancel := context.WithTimeout(parent, RouteOpt.Timeout)
-defer cancel()
-req.Ctx = ctx // 消费协程把它传给声明了 ctx 首参的业务方法
 select {
 case res := <-req.ResultChan:
-    return res, codeOK
+    if ctx.Err() == nil { return res, codeOK }
 case <-ctx.Done():
-    return timeout, codeTimeout
 }
+return timeout, codeTimeout
 ```
+
+取消不会从 channel 中间移除元素，队列容量在出队时释放。全局和分组 worker 都在调用前检查，包含不接收 ctx 的旧方法。检查之后再发生取消，只能由业务协作退出；`888` 不保证撤销已经发生的副作用。
 
 > 历史问题说明：旧实现会在超时路径 `close(resultChan)`，而消费协程仍在向该 channel 发送，导致“send on closed channel” panic，进而整个队列消费协程退出，后续请求全部挂死。当前实现通过“永不关闭 + 缓冲回写”彻底消除该问题。
 
@@ -223,6 +221,17 @@ examples/          可运行示例（basic / queue / chan / metadata）
 
 - proto 模式仅支持入参反序列化，响应仍按 JSON 序列化返回；
 - 已支持按 handler 分组的独立队列（`RouteOption.Groups`：每组独立 `QueueSize`/`WorkerNum`，隔离限流——一个慢组打满自己的队列不会占用全局队列与其他组 worker；未配置的组仍走全局队列）；优先级队列尚未实现；
-- 超时协作式取消已支持：业务方法声明 `context.Context` 首参时，`Timeout` 触发（或 HTTP 客户端断开）会取消注入的 ctx，方法可据此提前退出；未声明 ctx 的旧方法仍无法被强制中断（会执行完毕，结果丢弃）；WebSocket 入口只受 `Timeout` 约束，不随连接断开取消；
+- 已取消的排队请求出队时跳过；执行中支持协作式取消，见 §5.2。WebSocket 入口只受 `Timeout` 约束，不随连接断开取消；
 - 优雅停机已支持：`StartOption.ShutdownTimeout`（默认 5s）+ SIGINT/SIGTERM 或 `StartOption.Stop` 关闭 → `http.Server.Shutdown` 停止接收新请求并等待在途 HTTP 请求完成（WebSocket 长连接不在 Shutdown 等待范围内）；其他 `ListenAndServe` 错误仍 `log.Fatal`；
 - WS 鉴权依赖业务侧 `HandlerPre`，框架不维护连接级登录态。
+
+### 8.1 下一轮 TODO（2026-12-30 复查）
+
+优先处理生命周期问题，再扩展协议。每项都应有可重复的回归测试，并通过全量 `-race`。
+
+| 优先级 | 事项与依据 | 验收条件 |
+|---|---|---|
+| P1 · AR-1 | **等待 HTTP 停机完成**。`StartServer` 只等待 `ListenAndServe` 返回，`Shutdown` 在另一个协程中运行。 | 用通道阻塞在途请求；触发 `Stop` 后拒绝新连接，但 `StartServer` 必须等响应完成或 `ShutdownTimeout` 到期才返回。分别验证正常和超时两条路径。 |
+| P1 · AR-2 | **回收全局和分组 worker**。当前 worker 等待读取 channel，服务退出时没有相应的退出通知。 | 在 AR-1 基础上，连续启停两次，第二次禁用分组；旧队列不再接收新请求，空闲 worker 全部退出，执行中任务结束后可退出；不复用旧分组，不向已关闭通道发送。 |
+| P1 · AR-3 | **固定单次请求的路由版本**。参数绑定、`HandlerPre` 和 `FncCall` 分别查表，同名组重新注册可能混用两版方法。 | 暂停消费，注册不同入参的新版本后恢复；已接收请求只使用原版本的校验和方法，新请求只使用新版本，不出现反射 panic。 |
+| P2 · AR-4 | **WebSocket 断连取消**。当前串行读消息时无法在处理期间发现连接关闭。 | 客户端关闭后，正在等待的业务 ctx 在超时前收到取消；保留单读单写、响应顺序和 `req_id: 0`，另一连接不受影响。 |

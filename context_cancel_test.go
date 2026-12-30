@@ -166,11 +166,13 @@ func TestRegisterContextSignatureValidation(t *testing.T) {
 
 type parentCancelHandler struct {
 	AutoHandler
+	onStart context.CancelFunc
 	errCh   chan error
 	release chan struct{}
 }
 
 func (h *parentCancelHandler) Wait(ctx context.Context, msg map[string]interface{}) interface{} {
+	h.onStart() // 确定已开始执行再取消，避免误测成排队取消。
 	<-ctx.Done()
 	h.errCh <- ctx.Err()
 	<-h.release
@@ -180,16 +182,13 @@ func (h *parentCancelHandler) Wait(ctx context.Context, msg map[string]interface
 // 父 context 取消（非 Timeout）也要传到业务方法；返回码沿用 codeTimeout，不区分原因。
 func TestInvokeContextParentCancellation(t *testing.T) {
 	bootQueue(t, 2*time.Second, 4, 1)
-	h := &parentCancelHandler{errCh: make(chan error, 1), release: make(chan struct{})}
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := &parentCancelHandler{onStart: cancel, errCh: make(chan error, 1), release: make(chan struct{})}
 	(&AutoRoute{}).Register("t_ctx_parent", h)
 	clearGroup(t, "t_ctx_parent")
 	t.Cleanup(func() { close(h.release) }) // LIFO：先放行业务方法，再执行 bootQueue 的队列清理
 
-	parent, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
 	start := time.Now()
 	_, code := App.invokeContext(parent, "t_ctx_parent", "Wait", map[string]any{}, nil, false)
 	if code != codeTimeout {
@@ -211,23 +210,20 @@ func TestInvokeContextParentCancellation(t *testing.T) {
 // HTTP 入口必须把 c.Request.Context() 传进业务方法；客户端断开即取消。
 func TestRouteMidPassesRequestContext(t *testing.T) {
 	bootQueue(t, 2*time.Second, 4, 1)
-	h := &parentCancelHandler{errCh: make(chan error, 1), release: make(chan struct{})}
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := &parentCancelHandler{onStart: cancel, errCh: make(chan error, 1), release: make(chan struct{})}
 	(&AutoRoute{}).Register("t_http_ctx", h)
 	clearGroup(t, "t_http_ctx")
 	t.Cleanup(func() { close(h.release) })
 
 	gin.SetMode(gin.TestMode)
-	parent, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/t_http_ctx/Wait", nil).WithContext(parent)
 	c := newGinCtx(req)
 	done := make(chan struct{})
 	go func() {
 		App.RouteMid(c)
 		close(done)
-	}()
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
 	}()
 	select {
 	case <-done:
