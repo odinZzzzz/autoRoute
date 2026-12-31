@@ -91,7 +91,9 @@ func StartServer(option StartOption) *AutoRoute {
 	})
 	// 优雅停机：SIGINT/SIGTERM 或 option.Stop 关闭 → 停止接收新请求并在
 	// shutdownTimeout 内等待在途 HTTP 请求结束。
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-ctx.Done():
 		case <-option.Stop:
@@ -105,6 +107,9 @@ func StartServer(option StartOption) *AutoRoute {
 	if err := g.Wait(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	// ListenAndServe 在停机开始时就可能返回；必须等 Shutdown 把在途 HTTP
+	// 请求排空（或 ShutdownTimeout 到期）后，StartServer 才能返回。
+	<-shutdownDone
 	return aRoute
 }
 

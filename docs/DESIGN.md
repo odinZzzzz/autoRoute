@@ -46,7 +46,7 @@ HTTP 与 WS 请求都通过 `invokeContext` 调度，按 handler 选择分组队
 3. 创建 `AutoRoute` 实例并赋值给全局 `App`（必须先于队列协程启动）；
 4. 注册 `/ws` 长连接监听，执行用户 `InitHandler` 完成业务注册；
 5. 挂载 `RouteMid` 全局中间件，启动 `WorkerNum` 个消费协程；
-6. `ListenAndServe` 阻塞运行，服务异常时 `log.Fatal` 退出。
+6. `ListenAndServe` 阻塞运行，服务异常时 `log.Fatal` 退出；收到停机信号后等待 `server.Shutdown` 完成（或 `ShutdownTimeout` 到期）再返回。
 
 ### 3.2 HTTP 请求链路 `RouteMid`
 
@@ -222,7 +222,7 @@ examples/          可运行示例（basic / queue / chan / metadata）
 - proto 模式仅支持入参反序列化，响应仍按 JSON 序列化返回；
 - 已支持按 handler 分组的独立队列（`RouteOption.Groups`：每组独立 `QueueSize`/`WorkerNum`，隔离限流——一个慢组打满自己的队列不会占用全局队列与其他组 worker；未配置的组仍走全局队列）；优先级队列尚未实现；
 - 已取消的排队请求出队时跳过；执行中支持协作式取消，见 §5.2。WebSocket 入口只受 `Timeout` 约束，不随连接断开取消；
-- 优雅停机已支持：`StartOption.ShutdownTimeout`（默认 5s）+ SIGINT/SIGTERM 或 `StartOption.Stop` 关闭 → `http.Server.Shutdown` 停止接收新请求并等待在途 HTTP 请求完成（WebSocket 长连接不在 Shutdown 等待范围内）；其他 `ListenAndServe` 错误仍 `log.Fatal`；
+- 优雅停机已支持：`StartOption.ShutdownTimeout`（默认 5s）+ SIGINT/SIGTERM 或 `StartOption.Stop` 关闭 → `http.Server.Shutdown` 停止接收新请求并等待在途 HTTP 请求完成或超时后返回（WebSocket 长连接不在 Shutdown 等待范围内）；其他 `ListenAndServe` 错误仍 `log.Fatal`；
 - WS 鉴权依赖业务侧 `HandlerPre`，框架不维护连接级登录态。
 
 ### 8.1 下一轮 TODO（2026-12-30 复查）
@@ -231,7 +231,9 @@ examples/          可运行示例（basic / queue / chan / metadata）
 
 | 优先级 | 事项与依据 | 验收条件 |
 |---|---|---|
-| P1 · AR-1 | **等待 HTTP 停机完成**。`StartServer` 只等待 `ListenAndServe` 返回，`Shutdown` 在另一个协程中运行。 | 用通道阻塞在途请求；触发 `Stop` 后拒绝新连接，但 `StartServer` 必须等响应完成或 `ShutdownTimeout` 到期才返回。分别验证正常和超时两条路径。 |
 | P1 · AR-2 | **回收全局和分组 worker**。当前 worker 等待读取 channel，服务退出时没有相应的退出通知。 | 在 AR-1 基础上，连续启停两次，第二次禁用分组；旧队列不再接收新请求，空闲 worker 全部退出，执行中任务结束后可退出；不复用旧分组，不向已关闭通道发送。 |
 | P1 · AR-3 | **固定单次请求的路由版本**。参数绑定、`HandlerPre` 和 `FncCall` 分别查表，同名组重新注册可能混用两版方法。 | 暂停消费，注册不同入参的新版本后恢复；已接收请求只使用原版本的校验和方法，新请求只使用新版本，不出现反射 panic。 |
 | P2 · AR-4 | **WebSocket 断连取消**。当前串行读消息时无法在处理期间发现连接关闭。 | 客户端关闭后，正在等待的业务 ctx 在超时前收到取消；保留单读单写、响应顺序和 `req_id: 0`，另一连接不受影响。 |
+| P2 · AR-5 | **防止重复启动与状态串扰**。`StartServer` 写入包级 `RouteOpt` / `reqChannel` / `App` / `groupChannels`，第二个实例会覆盖第一个实例的调度状态。 | 并发启动两个独立端口/队列实例时，请求不串到另一个实例；或明确拒绝重复启动并返回可处理错误。验证失败启动不留下半初始化状态。 |
+
+已完成（2026-12-31）：AR-1 等待 HTTP 停机完成。`StartServer` 现在等待 `server.Shutdown` 排空在途请求（或 `ShutdownTimeout` 到期）后再返回；`shutdown_test.go` 新增在途阻塞与超时返回两条回归；autoRoute 主包覆盖率 95.4%→**95.7%**。

@@ -24,7 +24,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的 Go 自动�
 - **双协议（HTTP & WebSocket）：**HTTP 路由与 `/ws` 消息共享同一调度器；WebSocket 支持 JSON 对象与旧版 Base64 载荷。
 - **请求调度（Bounded queue）：**队列满返回 `886`，超时返回 `888`；支持独立分组队列和 `context.Context` 协作式取消。
 - **预处理（HandlerPre）：**可注册预处理检查，返回 false 时拒绝请求；仍需业务方自行实现实际鉴权。
-- **优雅停机（Shutdown）：**SIGINT/SIGTERM 或关闭 `StartOption.Stop` 会触发 `http.Server.Shutdown`（`ShutdownTimeout` 默认 5s）。`StartServer` 返回不保证排空完成，见设计文档 §8.1。
+- **优雅停机（Shutdown）：**SIGINT/SIGTERM 或关闭 `StartOption.Stop` 会触发 `http.Server.Shutdown`（`ShutdownTimeout` 默认 5s）；`StartServer` 会等待在途 HTTP 请求排空或 `ShutdownTimeout` 到期后返回。
 
 ## 快速开始
 

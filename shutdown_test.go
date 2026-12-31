@@ -46,8 +46,8 @@ func freeTCPPort(t *testing.T) int {
 //   - StartServer 正常返回（http.ErrServerClosed 不触发 log.Fatal）；
 //   - 停机后新请求失败（不再监听）。
 func TestStartServerGracefulShutdown(t *testing.T) {
-	prevOpt, prevQueue, prevApp := RouteOpt, reqChannel, App
-	t.Cleanup(func() { RouteOpt, reqChannel, App = prevOpt, prevQueue, prevApp })
+	prevOpt, prevQueue, prevApp, prevGroups := RouteOpt, reqChannel, App, groupChannels
+	t.Cleanup(func() { RouteOpt, reqChannel, App, groupChannels = prevOpt, prevQueue, prevApp, prevGroups })
 	clearGroup(t, "graceful")
 	for len(gracefulSlowStarted) > 0 {
 		<-gracefulSlowStarted
@@ -112,6 +112,12 @@ func TestStartServerGracefulShutdown(t *testing.T) {
 	}
 	close(stop)
 
+	// Shutdown 还在等待在途 Slow 完成；StartServer 不能先返回。
+	select {
+	case <-done:
+		t.Fatal("StartServer 在在途请求完成前返回")
+	case <-time.After(50 * time.Millisecond):
+	}
 	select {
 	case r := <-inflight:
 		if r.err != nil {
@@ -133,5 +139,103 @@ func TestStartServerGracefulShutdown(t *testing.T) {
 	client2 := &http.Client{Timeout: time.Second}
 	if _, err := client2.Get(fastURL); err == nil {
 		t.Error("停机后新请求不应成功")
+	}
+}
+
+type shutdownHoldHandler struct {
+	AutoHandler
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *shutdownHoldHandler) Fast(msg map[string]interface{}) interface{} {
+	return map[string]any{"code": 200, "fast": true}
+}
+
+func (h *shutdownHoldHandler) Hold(msg map[string]interface{}) interface{} {
+	close(h.started)
+	<-h.release
+	return map[string]any{"code": 200, "held": true}
+}
+
+// ShutdownTimeout 到期后 StartServer 应返回，即使业务 handler 仍未结束。
+func TestStartServerReturnsAfterShutdownTimeout(t *testing.T) {
+	prevOpt, prevQueue, prevApp, prevGroups := RouteOpt, reqChannel, App, groupChannels
+	t.Cleanup(func() { RouteOpt, reqChannel, App, groupChannels = prevOpt, prevQueue, prevApp, prevGroups })
+	clearGroup(t, "shutdown_hold")
+
+	h := &shutdownHoldHandler{started: make(chan struct{}), release: make(chan struct{})}
+	port := freeTCPPort(t)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		StartServer(StartOption{
+			Port:            port,
+			Host:            "127.0.0.1",
+			InitHandler:     func(r *AutoRoute) { r.Register("shutdown_hold", h) },
+			Option:          RouteOption{Timeout: 3 * time.Second, QueueSize: 4, WorkerNum: 1},
+			ShutdownTimeout: 60 * time.Millisecond,
+			Stop:            stop,
+		})
+	}()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	fastURL := fmt.Sprintf("http://127.0.0.1:%d/shutdown_hold/Fast", port)
+	holdURL := fmt.Sprintf("http://127.0.0.1:%d/shutdown_hold/Hold", port)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := client.Get(fastURL)
+		if err == nil {
+			_ = resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server 未启动: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	type result struct {
+		status int
+		err    error
+	}
+	held := make(chan result, 1)
+	go func() {
+		resp, err := client.Get(holdURL)
+		if err != nil {
+			held <- result{err: err}
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		held <- result{status: resp.StatusCode}
+	}()
+	select {
+	case <-h.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Hold 请求未进入 handler")
+	}
+
+	close(stop)
+	start := time.Now()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(h.release)
+		t.Fatal("ShutdownTimeout 到期后 StartServer 未返回")
+	}
+	elapsed := time.Since(start)
+	close(h.release)
+	if elapsed < 40*time.Millisecond {
+		t.Fatalf("StartServer 在 ShutdownTimeout 前返回: %v", elapsed)
+	}
+	select {
+	case r := <-held:
+		if r.err != nil || r.status != http.StatusOK {
+			t.Errorf("在途请求在 handler 结束后应能完成: %+v", r)
+		}
+	case <-time.After(time.Second):
+		t.Error("在途请求未在 handler 释放后完成")
 	}
 }
