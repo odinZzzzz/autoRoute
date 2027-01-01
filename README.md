@@ -23,6 +23,7 @@ AutoRoute 是一个基于 [Gin](https://github.com/gin-gonic/gin) 的 Go 自动�
 - **参数适配（Parameter binding）：**支持无入参、`map`、结构体和结构体指针；HTTP query、form、JSON、multipart 文本参数自动合并。
 - **双协议（HTTP & WebSocket）：**HTTP 路由与 `/ws` 消息共享同一调度器；WebSocket 支持 JSON 对象与旧版 Base64 载荷。
 - **请求调度（Bounded queue）：**队列满返回 `886`，超时返回 `888`；支持独立分组队列和 `context.Context` 协作式取消。
+- **生命周期（Workers）：**停服后停止该轮全局/分组 worker；执行中的业务方法结束后退出，下一轮启动不复用旧分组队列。
 - **预处理（HandlerPre）：**可注册预处理检查，返回 false 时拒绝请求；仍需业务方自行实现实际鉴权。
 - **优雅停机（Shutdown）：**SIGINT/SIGTERM 或关闭 `StartOption.Stop` 会触发 `http.Server.Shutdown`（`ShutdownTimeout` 默认 5s）；`StartServer` 会等待在途 HTTP 请求排空或 `ShutdownTimeout` 到期后返回。
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"github.com/odinZzzzz/autoRoute/tool"
 	"google.golang.org/protobuf/proto"
@@ -63,16 +64,45 @@ func enqueue(req *tool.ReqData) (interface{}, int) {
 	}
 }
 
+// queueWatch 记录一轮服务的消费协程；stopWorkers 让空闲/当前任务结束后的 worker 退出。
+type queueWatch struct {
+	stop chan struct{}
+	once sync.Once
+	wg   sync.WaitGroup
+}
+
+func (w *queueWatch) stopWorkers() {
+	if w == nil {
+		return
+	}
+	w.once.Do(func() { close(w.stop) })
+}
+
+// wait 等待本组消费协程全部退出（测试/嵌入式调用可用；StartServer 不等待超时中的业务任务）。
+func (w *queueWatch) wait() {
+	if w != nil {
+		w.wg.Wait()
+	}
+}
+
 // startQueueWatch 启动一组消费协程
-func startQueueWatch(app *AutoRoute) {
+func startQueueWatch(app *AutoRoute) *queueWatch {
+	w := &queueWatch{stop: make(chan struct{})}
+	launch := func(q chan *tool.ReqData) {
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			queueWorkerUntil(app, q, w.stop)
+		}()
+	}
 	for i := 0; i < RouteOpt.WorkerNum; i++ {
-		go queueWorker(app, reqChannel)
+		launch(reqChannel)
 	}
 	LogDebug(fmt.Sprintf("队列消费协程启动成功, 数量 %d", RouteOpt.WorkerNum))
 
 	// 按 handler 分组的独立队列（隔离限流）：每组自己的容量与消费协程数
 	if len(RouteOpt.Groups) == 0 {
-		return
+		return w
 	}
 	groupChannels = make(map[string]chan *tool.ReqData, len(RouteOpt.Groups))
 	for group, opt := range RouteOpt.Groups {
@@ -87,30 +117,65 @@ func startQueueWatch(app *AutoRoute) {
 		ch := make(chan *tool.ReqData, size)
 		groupChannels[group] = ch
 		for i := 0; i < workers; i++ {
-			go queueWorker(app, ch)
+			launch(ch)
 		}
 		LogDebug(fmt.Sprintf("队列消费协程启动成功, 分组 %s 数量 %d", group, workers))
 	}
+	return w
 }
 
 // queueWorker 单个消费协程: 执行业务方法并把结果回写到请求方
 func queueWorker(app *AutoRoute, queue <-chan *tool.ReqData) {
-	for req := range queue {
-		func() {
-			defer func() {
-				if err := recover(); err != nil {
-					LogErr(fmt.Errorf("handler %s/%s 执行异常: %v", req.HandlerName, req.MethodName, err))
-					deliver(req, errResp(codeInternal, "接口内部错误"))
-				}
-			}()
-			// 排队期间调用方可能已经离开。旧签名不能感知取消，也必须跳过。
-			if req.Ctx != nil && req.Ctx.Err() != nil {
-				deliver(req, errResp(codeTimeout, "接口繁忙,请重试"))
+	queueWorkerUntil(app, queue, nil)
+}
+
+// queueWorkerUntil 消费一个队列；stop 关闭后不再接收新任务，当前业务方法结束后退出。
+func queueWorkerUntil(app *AutoRoute, queue <-chan *tool.ReqData, stop <-chan struct{}) {
+	for {
+		req, ok := nextReq(queue, stop)
+		if !ok {
+			return
+		}
+		if stop != nil {
+			select {
+			case <-stop:
 				return
+			default:
 			}
-			deliver(req, app.FncCall(req))
-		}()
+		}
+		executeReq(app, req)
 	}
+}
+
+func nextReq(queue <-chan *tool.ReqData, stop <-chan struct{}) (*tool.ReqData, bool) {
+	if stop == nil {
+		req, ok := <-queue
+		return req, ok
+	}
+	select {
+	case <-stop:
+		return nil, false
+	case req, ok := <-queue:
+		if !ok {
+			return nil, false
+		}
+		return req, true
+	}
+}
+
+func executeReq(app *AutoRoute, req *tool.ReqData) {
+	defer func() {
+		if err := recover(); err != nil {
+			LogErr(fmt.Errorf("handler %s/%s 执行异常: %v", req.HandlerName, req.MethodName, err))
+			deliver(req, errResp(codeInternal, "接口内部错误"))
+		}
+	}()
+	// 排队期间调用方可能已经离开。旧签名不能感知取消，也必须跳过。
+	if req.Ctx != nil && req.Ctx.Err() != nil {
+		deliver(req, errResp(codeTimeout, "接口繁忙,请重试"))
+		return
+	}
+	deliver(req, app.FncCall(req))
 }
 
 // deliver 向请求方回写结果, 不阻塞消费协程

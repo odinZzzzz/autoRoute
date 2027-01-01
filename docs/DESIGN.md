@@ -177,6 +177,8 @@ return timeout, codeTimeout
 
 取消不会从 channel 中间移除元素，队列容量在出队时释放。全局和分组 worker 都在调用前检查，包含不接收 ctx 的旧方法。检查之后再发生取消，只能由业务协作退出；`888` 不保证撤销已经发生的副作用。
 
+停机时 `StartServer` 会停止该轮 worker：空闲 worker 立即退出，正在执行的任务在当前方法返回后退出；分组队列在下一轮启动时清空重建，不关闭 channel，避免排队中的 enqueue 向已关闭 channel 发送。
+
 > 历史问题说明：旧实现会在超时路径 `close(resultChan)`，而消费协程仍在向该 channel 发送，导致“send on closed channel” panic，进而整个队列消费协程退出，后续请求全部挂死。当前实现通过“永不关闭 + 缓冲回写”彻底消除该问题。
 
 ### 5.3 参数
@@ -231,9 +233,11 @@ examples/          可运行示例（basic / queue / chan / metadata）
 
 | 优先级 | 事项与依据 | 验收条件 |
 |---|---|---|
-| P1 · AR-2 | **回收全局和分组 worker**。当前 worker 等待读取 channel，服务退出时没有相应的退出通知。 | 在 AR-1 基础上，连续启停两次，第二次禁用分组；旧队列不再接收新请求，空闲 worker 全部退出，执行中任务结束后可退出；不复用旧分组，不向已关闭通道发送。 |
 | P1 · AR-3 | **固定单次请求的路由版本**。参数绑定、`HandlerPre` 和 `FncCall` 分别查表，同名组重新注册可能混用两版方法。 | 暂停消费，注册不同入参的新版本后恢复；已接收请求只使用原版本的校验和方法，新请求只使用新版本，不出现反射 panic。 |
 | P2 · AR-4 | **WebSocket 断连取消**。当前串行读消息时无法在处理期间发现连接关闭。 | 客户端关闭后，正在等待的业务 ctx 在超时前收到取消；保留单读单写、响应顺序和 `req_id: 0`，另一连接不受影响。 |
 | P2 · AR-5 | **防止重复启动与状态串扰**。`StartServer` 写入包级 `RouteOpt` / `reqChannel` / `App` / `groupChannels`，第二个实例会覆盖第一个实例的调度状态。 | 并发启动两个独立端口/队列实例时，请求不串到另一个实例；或明确拒绝重复启动并返回可处理错误。验证失败启动不留下半初始化状态。 |
+| P2 · AR-6 | **WebSocket 与 HTTP 共享停机排空**。当前 `Shutdown` 只等待 HTTP 请求，WebSocket 长连接不等待、也不随 `Stop` 关闭。 | 建立 WS 连接并停在读取循环，触发 `Stop` 后有界时间内关闭连接、读取协程退出；普通 HTTP 在途请求仍按 `ShutdownTimeout` 排空，客户端收到明确关闭结果。 |
 
 已完成（2026-12-31）：AR-1 等待 HTTP 停机完成。`StartServer` 现在等待 `server.Shutdown` 排空在途请求（或 `ShutdownTimeout` 到期）后再返回；`shutdown_test.go` 新增在途阻塞与超时返回两条回归；autoRoute 主包覆盖率 95.4%→**95.7%**。
+
+已完成（2027-01-01）：AR-2 回收全局和分组 worker。`startQueueWatch` 注入 `queueWatch.stopWorkers()`，停服后空闲 worker 退出、执行中任务返回后退出；下一轮启动清空 `groupChannels` 不复用旧分组。新增 `TestQueueWatchStopReclaimsWorkers` 与 `TestStartServerResetsStaleGroupQueues` 回归；主包覆盖率 **95.5%**。

@@ -49,6 +49,8 @@ func StartServer(option StartOption) *AutoRoute {
 		option.InitHandler = func(route *AutoRoute) {}
 	}
 	reqChannel = make(chan *tool.ReqData, RouteOpt.QueueSize)
+	// 新的一轮服务不能沿用上一轮的 handler 分组队列。
+	groupChannels = nil
 
 	if !RouteOpt.Debug {
 		gin.SetMode(gin.ReleaseMode)
@@ -73,7 +75,7 @@ func StartServer(option StartOption) *AutoRoute {
 	}
 	// 同步注册队列消费协程（startQueueWatch 只起 goroutine 后立即返回）：
 	// 保证在监听开始前 worker 已就绪，也避免异步读全局 reqChannel/RouteOpt 的竞态。
-	startQueueWatch(aRoute)
+	queueWatch := startQueueWatch(aRoute)
 
 	LogDebug(fmt.Sprintf("autoRouteServer%s 启动成功", addr))
 	LogDebug(asciiBanner)
@@ -110,6 +112,7 @@ func StartServer(option StartOption) *AutoRoute {
 	// ListenAndServe 在停机开始时就可能返回；必须等 Shutdown 把在途 HTTP
 	// 请求排空（或 ShutdownTimeout 到期）后，StartServer 才能返回。
 	<-shutdownDone
+	queueWatch.stopWorkers()
 	return aRoute
 }
 
