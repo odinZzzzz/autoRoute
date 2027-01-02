@@ -58,6 +58,23 @@ func (h *handlerData) FuncContext(ctx context.Context, args []reflect.Value) (in
 	return h.Func(callArgs)
 }
 
+// runHandlerPre 执行已捕获的预处理函数；返回 true 表示放行。
+func runHandlerPre(handler handlerData, args []reflect.Value) bool {
+	res, ok := handler.Func(args)
+	if !ok {
+		return false
+	}
+	// 兼容返回 bool 或 *bool 的预处理函数
+	v := reflect.ValueOf(res)
+	if v.Kind() == reflect.Bool {
+		return v.Bool()
+	}
+	if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Bool {
+		return v.Elem().Bool()
+	}
+	return false
+}
+
 // Register 注册 handler 组, 组名即 URL 第一段, 方法名即第二段
 func (a *AutoRoute) Register(group string, handler interface{}) {
 	a.registerHandler(group, handler)

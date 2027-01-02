@@ -16,6 +16,9 @@ type ReqData struct {
 	// Ctx 由调度层注入：业务方法声明 context.Context 首参时传给方法。
 	// 直接构造 ReqData 调用 FncCall 时可为 nil，框架回落 context.Background()。
 	Ctx context.Context
+	// HandlerData 保存本次请求捕获的路由表版本；调度层使用它避免重注册后混用版本。
+	// 直接构造 ReqData 调用 FncCall 时可为 nil，框架回落按名称查表。
+	HandlerData interface{}
 }
 
 // Queue 队列结构体

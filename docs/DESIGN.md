@@ -104,6 +104,8 @@ HTTP 与 WS 请求都通过 `invokeContext` 调度，按 handler 选择分组队
 - `HandlerPre` 被注册为预处理函数，外部 URL 不可直接调用；
 - 指针接收者的方法需要以指针形式注册（`&xxxHandler{}`）。注册时缓存绑定接收者的方法，调用时直接执行；同名组重新注册时更新绑定。
 
+单次请求进入调度时会在同一把读锁下捕获方法与 `HandlerPre`，入队时一并保存方法快照；worker 执行时不再按名称重查，因此同名组重新注册不会把旧入参交给新方法。
+
 注册期会对方法签名做校验，非法签名直接跳过并输出启动警告（快速失败），避免请求阶段才 panic：
 
 - 业务方法可选前置 `context.Context`，之后最多一个业务入参；ctx 必须是接收者之后的第一个参数；
@@ -233,11 +235,13 @@ examples/          可运行示例（basic / queue / chan / metadata）
 
 | 优先级 | 事项与依据 | 验收条件 |
 |---|---|---|
-| P1 · AR-3 | **固定单次请求的路由版本**。参数绑定、`HandlerPre` 和 `FncCall` 分别查表，同名组重新注册可能混用两版方法。 | 暂停消费，注册不同入参的新版本后恢复；已接收请求只使用原版本的校验和方法，新请求只使用新版本，不出现反射 panic。 |
 | P2 · AR-4 | **WebSocket 断连取消**。当前串行读消息时无法在处理期间发现连接关闭。 | 客户端关闭后，正在等待的业务 ctx 在超时前收到取消；保留单读单写、响应顺序和 `req_id: 0`，另一连接不受影响。 |
 | P2 · AR-5 | **防止重复启动与状态串扰**。`StartServer` 写入包级 `RouteOpt` / `reqChannel` / `App` / `groupChannels`，第二个实例会覆盖第一个实例的调度状态。 | 并发启动两个独立端口/队列实例时，请求不串到另一个实例；或明确拒绝重复启动并返回可处理错误。验证失败启动不留下半初始化状态。 |
 | P2 · AR-6 | **WebSocket 与 HTTP 共享停机排空**。当前 `Shutdown` 只等待 HTTP 请求，WebSocket 长连接不等待、也不随 `Stop` 关闭。 | 建立 WS 连接并停在读取循环，触发 `Stop` 后有界时间内关闭连接、读取协程退出；普通 HTTP 在途请求仍按 `ShutdownTimeout` 排空，客户端收到明确关闭结果。 |
+| P2 · AR-7 | **支持优先级队列**。当前已按 handler 分组隔离，但组内仍是 FIFO，无法保证紧急请求先出队。 | 同组高优先级请求先于低优先级出队，同优先级保持 FIFO；队列满、取消跳过、worker 回收和分组隔离语义保持，补充高负载下低优先级饥饿边界测试。 |
 
 已完成（2026-12-31）：AR-1 等待 HTTP 停机完成。`StartServer` 现在等待 `server.Shutdown` 排空在途请求（或 `ShutdownTimeout` 到期）后再返回；`shutdown_test.go` 新增在途阻塞与超时返回两条回归；autoRoute 主包覆盖率 95.4%→**95.7%**。
 
 已完成（2027-01-01）：AR-2 回收全局和分组 worker。`startQueueWatch` 注入 `queueWatch.stopWorkers()`，停服后空闲 worker 退出、执行中任务返回后退出；下一轮启动清空 `groupChannels` 不复用旧分组。新增 `TestQueueWatchStopReclaimsWorkers` 与 `TestStartServerResetsStaleGroupQueues` 回归；主包覆盖率 **95.5%**。
+
+已完成（2027-01-02）：AR-3 固定单次请求的路由版本。`invokeContext` 在单次读锁下捕获方法与 `HandlerPre`，`tool.ReqData.HandlerData` 携带方法快照；`queueWorker/FncCall` 优先执行快照，避免重注册不同入参导致反射 panic。新增 `TestQueuedRequestKeepsCapturedRouteVersion`；主包覆盖率 **93.9%**（全量测试、`go vet`、`-race×3` 通过）。

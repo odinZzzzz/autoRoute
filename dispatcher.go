@@ -29,6 +29,15 @@ func queueFor(handlerName string) chan *tool.ReqData {
 
 // FncCall 根据 ReqData 执行注册的业务方法, 供队列消费协程调用
 func (a *AutoRoute) FncCall(r *tool.ReqData) interface{} {
+	// 优先执行调度层捕获的版本，重注册同名组不会把旧入参交给新方法。
+	if r.HandlerData != nil {
+		if method, ok := r.HandlerData.(*handlerData); ok {
+			if res, ok := method.FuncContext(r.Ctx, r.Param); ok {
+				return res
+			}
+			return nil
+		}
+	}
 	handlerMapMu.RLock()
 	method, ok := AutoHandlerMap[r.HandlerName][r.MethodName]
 	handlerMapMu.RUnlock()
@@ -204,6 +213,7 @@ func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodNam
 	}
 	handlerMapMu.RLock()
 	method, ok := AutoHandlerMap[handlerName][methodName]
+	preHandler, hasPre := AutoHandlerMap[handlerName]["HandlerPre"]
 	handlerMapMu.RUnlock()
 	// HandlerPre 是预处理函数, 不允许被外部直接调用
 	if !ok || methodName == "HandlerPre" {
@@ -211,7 +221,7 @@ func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodNam
 	}
 
 	// 预处理: 存在 HandlerPre 且返回 false 时拒绝访问
-	if !a.RunHandlerPre(handlerName, []reflect.Value{reflect.ValueOf(merged)}) {
+	if hasPre && !runHandlerPre(preHandler, []reflect.Value{reflect.ValueOf(merged)}) {
 		return errResp(codeReject, "接口拒绝访问"), codeReject
 	}
 
@@ -253,6 +263,7 @@ func (a *AutoRoute) invokeContext(parent context.Context, handlerName, methodNam
 		Param:       args,
 		ResultChan:  make(chan interface{}, 1),
 		Ctx:         ctx,
+		HandlerData: &method,
 	}
 	if resp, code := enqueue(req); code != codeOK {
 		return resp, code
@@ -276,19 +287,7 @@ func (a *AutoRoute) RunHandlerPre(handlerName string, args []reflect.Value) bool
 	handler, ok := AutoHandlerMap[handlerName]["HandlerPre"]
 	handlerMapMu.RUnlock()
 	if ok {
-		res, ok := handler.Func(args)
-		if !ok {
-			return false
-		}
-		// 兼容返回 bool 或 *bool 的预处理函数
-		v := reflect.ValueOf(res)
-		if v.Kind() == reflect.Bool {
-			return v.Bool()
-		}
-		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Bool {
-			return v.Elem().Bool()
-		}
-		return false
+		return runHandlerPre(handler, args)
 	}
 	return true
 }
